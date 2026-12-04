@@ -116,9 +116,9 @@ lab ps 20260101_selftest_smoke1
 
 It runs `labkit.selftest`: three GPU jobs of a few seconds each, one job that fails
 on its first attempt and passes on the retry, and a CPU job that checks the others'
-`metrics.json`. `lab ps` shows the node each job ran on. `--no-tests` is needed
-because this repository doesn't include labkit's tests. To run it again, copy the spec
-to a new file, change `run_set_id` in the copy and submit that.
+`metrics.json`. `lab ps` shows the node each job ran on. `--no-tests` skips the
+unit-test step of `lab submit`. To run it again, copy the spec to a new file, change
+`run_set_id` in the copy and submit that.
 
 A project of your own:
 
@@ -350,20 +350,11 @@ central ones:
   do not shrink, so set `gpu_mem_gb` to the real peak.
 - **It runs from a checkout** under the shared home; `labd` follows the checkout's
   commit.
-- **The command is called `lab`**, like the GitLab CLI
-  [zaquestion/lab](https://github.com/zaquestion/lab). If you have both, the one that
-  comes first on your `PATH` runs.
-- **No tests here.** The test suite lives in a private development repository and isn't
-  included.
 
 ## When to use something else
 
-- Only one machine: [pueue](https://github.com/Nukesor/pueue) or
-  [gflow](https://github.com/AndPuQing/gflow) are simpler.
-- You can get a cluster scheduler installed on the machines:
-  [Slurm](https://slurm.schedmd.com/).
-- Kubernetes or the cloud: [SkyPilot](https://github.com/skypilot-org/skypilot),
-  [dstack](https://github.com/dstackai/dstack) or [Ray](https://github.com/ray-project/ray).
+On a single machine, [pueue](https://github.com/Nukesor/pueue) is simpler; if you can get
+a cluster scheduler installed, use [Slurm](https://slurm.schedmd.com/).
 
 ## Issues
 
