@@ -1,0 +1,29 @@
+#!/bin/sh
+# lab: run the labkit CLI of this checkout from its environment. The
+# environment is synced again whenever uv.lock has changed since the last sync.
+root=$(dirname "$(dirname "$(readlink -f "$0")")")
+if [ -z "$LAB_ROOT" ]; then
+  if [ -n "$LAB_ENV" ]; then
+    . "$LAB_ENV"
+  elif [ -r "$HOME/.config/lab/env.sh" ]; then
+    . "$HOME/.config/lab/env.sh"
+  else
+    . "$root/config/env.sh"
+  fi
+fi
+# One environment per home serves one checkout; another checkout must not
+# re-sync it to its own code.
+if [ "$(readlink -f "$LAB_ROOT")" != "$root" ]; then
+  echo "lab: LAB_ROOT is '$LAB_ROOT' but this launcher belongs to $root" >&2
+  exit 2
+fi
+venv="$HOME/.cache/lab/venvs/labkit/${LAB_PATHNS:?is not set by the environment script}"
+stamp="$venv/.uv-lock-sha256"
+want=$(sha256sum < "$root/uv.lock") || exit 1
+have=
+[ -r "$stamp" ] && read -r have < "$stamp"
+if [ "$have" != "$want" ]; then
+  UV_PROJECT_ENVIRONMENT="$venv" uv sync --frozen --project "$root" -q >&2 || exit 1
+  printf '%s\n' "$want" > "$stamp.$$" && mv "$stamp.$$" "$stamp" || exit 1
+fi
+exec "$venv/bin/python" -m labkit.cli.lab "$@"

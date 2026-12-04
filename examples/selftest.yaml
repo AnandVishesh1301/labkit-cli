@@ -1,0 +1,21 @@
+# Fleet self-test: GPU jobs on whichever nodes take them, one job that fails on its
+# first attempt and passes on the retry, and a CPU job that checks their metrics.
+# From the labkit checkout: lab submit examples/selftest.yaml --no-tests
+run_set_id: 20260101_selftest_smoke1
+project: labkit
+smoke: true
+max_attempts: 2
+stages:
+  - name: gpu
+    module: labkit.selftest
+    grid: {rep: [0, 1, 2]}
+    params: {seconds: 10}
+    requirements: {gpus: 1, cpus: 1}
+  - name: retry
+    module: labkit.selftest
+    params: {seconds: 2, fail_on_attempt: 1}
+    requirements: {gpus: 0, cpus: 1}
+  - name: verify
+    module: labkit.selftest
+    after: [gpu, retry]
+    requirements: {gpus: 0, cpus: 1}

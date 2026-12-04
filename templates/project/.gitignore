@@ -1,0 +1,24 @@
+# labkit / uv
+.code_pins/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+# machine-local / personal / secrets
+.env
+configs/paths/local.yaml
+keys/
+# outputs never live in the repo (see docs/DATA_LAYOUT.md)
+runs/
+wandb/
+# LaTeX build artifacts
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+papers/**/*.pdf

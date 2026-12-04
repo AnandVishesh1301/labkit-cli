@@ -1,0 +1,18 @@
+# End-to-end smoke: GPU generation cells sharded over any free GPUs, then a CPU barrier stage.
+run_set_id: {{date}}_smoke
+project: {{project}}
+smoke: true
+max_attempts: 2
+stages:
+  - name: gen
+    module: scripts.smoke_generate
+    grid: {seed: [0, 1, 2, 3]}
+    params:
+      max_new_tokens: 32
+      prompts: ["Write one sentence about rivers.", "Name a prime number and explain why."]
+    requirements: {gpus: 1, min_vram_gb: 8, cpus: 2, mem_gb: 16}
+  - name: verify
+    module: scripts.smoke_verify
+    after: [gen]
+    params: {upstream_stage: gen}
+    requirements: {gpus: 0, cpus: 2, mem_gb: 4}

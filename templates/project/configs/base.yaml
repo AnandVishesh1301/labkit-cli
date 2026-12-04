@@ -1,0 +1,4 @@
+# Defaults merged under every cell's params (cell params win). Read only by config.load_config().
+params:
+  model: Qwen/Qwen2.5-0.5B-Instruct
+  revision: 7ae557604adf67be50417f59c2c2f167def9a775   # pinned Hub commit (2024-09-25)
