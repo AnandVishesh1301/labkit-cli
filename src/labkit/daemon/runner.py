@@ -5,7 +5,11 @@ restarts. It is the only writer of the job's attempts/result files while it
 holds the claim. Sequence: take node-local GPU slot locks -> ensure the venv
 for this path namespace -> run the job (nice'd, logged, ended at its time
 limit) -> decide retry -> write result (final) or release the claim (retry).
-A runner whose claim no longer names it writes nothing.
+A runner whose claim no longer names it writes nothing. The job gets SIGTERM
+if its runner dies, so it never runs on without the runner that records it.
+SIGTERM to the runner cancels the job; SIGUSR1 makes it yield: the job gets
+SIGTERM, is killed if it is still there CANCEL_GRACE_S later, and is queued
+again without using an attempt.
 """
 
 from __future__ import annotations
@@ -31,11 +35,13 @@ from labkit.domain.jobs import (
     EXIT_LOST,
     EXIT_RETRY,
     EXIT_TIME_LIMIT,
+    EXIT_YIELDED,
     RetryDecision,
     backoff_s,
     retry_decision,
 )
 from labkit.domain.runset import PYTHON_PLACEHOLDER
+from labkit.domain.schedule import packs
 from labkit.io.atomic_io import open_append, read_json_or_none
 from labkit.io.bus_io import Bus
 from labkit.io.env_io import (
@@ -47,7 +53,12 @@ from labkit.io.env_io import (
     pathns,
 )
 from labkit.io.pin_io import ensure_venv, venv_dir
-from labkit.io.proc_io import kill_tree, starttime
+from labkit.io.proc_io import (
+    kill_tree,
+    parent_death_preexec,
+    signal_group,
+    starttime,
+)
 from labkit.io.queue_io import QueueStore
 
 OOM_MARKERS = (
@@ -58,26 +69,86 @@ OOM_MARKERS = (
 POLL_S = 5.0
 _child: subprocess.Popen[bytes] | None = None
 _cancelled = False
+_yielded = False
+_yield_sent = False
+_killed = False
 
 
 def _on_term(_sig: int, _frm: object) -> None:
     global _cancelled
     _cancelled = True
-    if _child is not None and _child.poll() is None:
+    if _child is not None and _child.poll() is None and not _yield_sent:
         os.killpg(_child.pid, signal.SIGTERM)
 
 
-def _lock_gpus(shm: Path, gpus: list[int]) -> list[int]:
-    fds = []
+def _on_yield(_sig: int, _frm: object) -> None:
+    global _yielded
+    if _cancelled:
+        return
+    if _child is None or _child.poll() is None:
+        _yielded = True
+        _stop_for_yield()
+
+
+def _stop_for_yield() -> None:
+    """SIGTERM the job once; the alarm kills it CANCEL_GRACE_S later."""
+    global _yield_sent
+    if _child is None or _yield_sent:
+        return
+    _yield_sent = True
+    signal_group(_child.pid, signal.SIGTERM)
+    signal.setitimer(signal.ITIMER_REAL, CANCEL_GRACE_S)
+
+
+def _on_alarm(_sig: int, _frm: object) -> None:
+    global _killed
+    if _child is not None and _child.poll() is None:
+        _killed = True
+        kill_tree(_child.pid)
+
+
+def _flock(path: Path, how: int) -> int | None:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, how | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _lock_gpus(shm: Path, gpus: list[int], max_jobs: int = 1) -> list[int]:
+    """Take this user's node-local locks of the job's GPUs.
+
+    A job that has its GPUs to itself (`max_jobs` 1) locks `gpu<g>.lock`
+    exclusively, as holders do. A packed job locks it shared and takes one
+    of `max_jobs` slot locks `gpu<g>.slot<s>.lock`, so packed jobs share a
+    GPU with each other only.
+
+    Raises:
+        BlockingIOError: A lock is taken.
+    """
+    fds: list[int] = []
+    how = fcntl.LOCK_EX if max_jobs == 1 else fcntl.LOCK_SH
     for g in gpus:
-        fd = os.open(shm / f"gpu{g}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
+        fd = _flock(shm / f"gpu{g}.lock", how)
+        if fd is not None and max_jobs > 1:
+            fds.append(fd)
+            fd = next(
+                (
+                    f
+                    for s in range(max_jobs)
+                    if (
+                        f := _flock(shm / f"gpu{g}.slot{s}.lock", fcntl.LOCK_EX)
+                    )
+                    is not None
+                ),
+                None,
+            )
+        if fd is None:
             for f in fds:
                 os.close(f)
-            raise
+            raise BlockingIOError(f"gpu {g} slot lock busy")
         fds.append(fd)
     return fds
 
@@ -188,8 +259,9 @@ def run_attempt(
             **fields,
         )
 
+    max_jobs = policy.max_jobs_per_gpu if packs(job.requirements, policy) else 1
     try:
-        fds = _lock_gpus(paths.shm, gpus)
+        fds = _lock_gpus(paths.shm, gpus, max_jobs)
     except BlockingIOError:
         with open_append(log) as fh:
             fh.write("gpu slot lock busy; requeue\n")
@@ -249,6 +321,10 @@ def run_attempt(
             with open_append(log) as fh:
                 fh.write("cancelled before start\n")
             return EXIT_CANCELLED, log
+        if _yielded:
+            with open_append(log) as fh:
+                fh.write("yielded before start\n")
+            return EXIT_YIELDED, log
         with open_append(log, "ab") as fh:
             _child = subprocess.Popen(
                 ["nice", "-n", str(nice), *argv],
@@ -258,14 +334,23 @@ def run_attempt(
                 stdout=fh,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
+                preexec_fn=parent_death_preexec(),
             )
             if _cancelled:  # SIGTERM arrived while spawning
                 os.killpg(_child.pid, signal.SIGTERM)
+            elif _yielded:  # SIGUSR1 arrived while spawning
+                _stop_for_yield()
             rc = supervise(
                 _child, log, job.time_limit_h, job.stall_after_min, warn
             )
+            signal.setitimer(signal.ITIMER_REAL, 0)
         if _cancelled:
             rc = EXIT_CANCELLED
+        elif _yielded:
+            with open_append(log) as fh:
+                killed = ", killed after the grace" if _killed else ""
+                fh.write(f"yielded its GPUs (job exit code {rc}{killed})\n")
+            rc = EXIT_YIELDED
         return rc, log
     except Exception:
         logger.exception("runner setup failed for {}", key)
@@ -287,11 +372,13 @@ def finalize(
     gpus: list[int],
     started: float,
     logged_on: str = "",
+    killed: bool = False,
 ) -> RetryDecision:
     """Apply the retry policy: write the result or release the claim.
 
     Either way the job's cap slots are freed. The attempt ran on `host`;
     its end is recorded in the event log of `logged_on` (default: `host`).
+    `killed` tells that a yielding job was killed after the grace.
     """
     logged_on = logged_on or host
     job = store.job(key)
@@ -300,10 +387,15 @@ def finalize(
     owner = store.owner(key) or {}
     att = store.attempts(key)
     tempfail = rc == EXIT_RETRY
-    attempt = att["attempt"] + (0 if tempfail else 1)
+    yielded = rc == EXIT_YIELDED
+    attempt = att["attempt"] + (0 if tempfail or yielded else 1)
     tempfails = att["tempfails"] + (1 if tempfail else 0)
+    counters = {"attempt": attempt, "tempfails": tempfails}
+    yields = att.get("yields", 0) + (1 if yielded else 0)
+    if yields:
+        counters["yields"] = yields
     decision = retry_decision(rc, attempt, job.max_attempts, tempfails)
-    oom = rc != 0 and _oom_in(log)
+    oom = rc != 0 and not yielded and _oom_in(log)
     now = bus.server_now()
     what = {"run_set": job.run_set_id, "job": key}
     ended = {
@@ -313,10 +405,10 @@ def finalize(
         "duration_s": round(now - started, 1),
         "oom": oom,
     }
+    if yielded:
+        ended["killed"] = killed
     if decision is RetryDecision.FINAL:
-        store.write_attempts(
-            key, {"attempt": attempt, "tempfails": tempfails, "not_before": 0.0}
-        )
+        store.write_attempts(key, {**counters, "not_before": 0.0})
         store.write_result(
             key,
             {
@@ -349,12 +441,14 @@ def finalize(
                 log=str(log),
             )
     else:
-        delay = 30.0 if tempfail else backoff_s(attempt)
+        if yielded:
+            delay = 0.0
+        else:
+            delay = 30.0 if tempfail else backoff_s(attempt)
         store.write_attempts(
             key,
             {
-                "attempt": attempt,
-                "tempfails": tempfails,
+                **counters,
                 "not_before": now + delay,
                 "last": {"rc": rc, "node": host, "gpus": gpus},
             },
@@ -368,7 +462,7 @@ def finalize(
             bus.append_event(
                 logged_on, EventKind.JOB_REQUEUED, **what, delay_s=delay
             )
-        else:
+        elif not yielded:
             bus.append_event(
                 logged_on,
                 EventKind.JOB_RETRY,
@@ -443,6 +537,8 @@ def main() -> int:
     ap.add_argument("--gpus", default="")
     a = ap.parse_args()
     signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGUSR1, _on_yield)
+    signal.signal(signal.SIGALRM, _on_alarm)
     host = hostname()
     bus = Bus(LabPaths.current().bus)
     store = QueueStore(bus.queue_dir(a.run_set))
@@ -464,7 +560,7 @@ def main() -> int:
             a.jobkey,
         )
         return 1
-    finalize(store, bus, a.jobkey, rc, log, host, gpus, started)
+    finalize(store, bus, a.jobkey, rc, log, host, gpus, started, killed=_killed)
     return 0
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import enum
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 
@@ -54,6 +54,9 @@ class Lease:
         reserve_gb: GPU memory the holder always leaves unused (it shrinks
             its hold when other processes need it).
         shared: Other users' processes were on the GPU when it was held.
+        started_at: NFS server time a packed job started (None otherwise);
+            its `mem_gb` counts as taken on the GPU while it loads.
+        borrow: The job borrows the GPU and yields it to other users.
     """
 
     gpu: int
@@ -70,6 +73,8 @@ class Lease:
     rehold: bool = False
     reserve_gb: float = field(kw_only=True)
     shared: bool = False
+    started_at: float | None = None
+    borrow: bool = False
 
 
 def new_hold(
@@ -120,8 +125,12 @@ def start_job(
     start: int | None,
     boot_id: str,
     run_set_id: str = "",
+    borrow: bool = False,
 ) -> Lease:
-    """HANDOFF -> JOB, or (no lease) -> JOB for a job on a free GPU."""
+    """HANDOFF -> JOB, or (no lease) -> JOB for a job on a free GPU.
+
+    Only a job on a free GPU may `borrow` it.
+    """
     if lease is None:
         return Lease(
             gpu=gpu,
@@ -132,6 +141,7 @@ def start_job(
             start=start,
             boot_id=boot_id,
             reserve_gb=0.0,
+            borrow=borrow,
         )
     if lease.state is not LeaseState.HANDOFF or lease.jobkey != jobkey:
         raise LeaseError(f"gpu {gpu}: start_job from {lease.state}")
@@ -143,6 +153,69 @@ def start_job(
         start=start,
         boot_id=boot_id,
     )
+
+
+def start_packed_job(
+    gpu: int,
+    jobkey: str,
+    pid: int,
+    start: int | None,
+    boot_id: str,
+    run_set_id: str,
+    mem_gb: float,
+    now: float,
+) -> Lease:
+    """JOB lease of a packed job; other packed jobs may share its GPU.
+
+    Args:
+        gpu: The GPU.
+        jobkey: The job.
+        pid: Its runner's PID.
+        start: Start time of `pid`.
+        boot_id: Kernel boot id.
+        run_set_id: Its run-set.
+        mem_gb: Its `gpu_mem_gb`.
+        now: NFS server time of the start.
+    """
+    if mem_gb <= 0:
+        raise LeaseError(f"gpu {gpu}: packed job without gpu_mem_gb")
+    return Lease(
+        gpu=gpu,
+        state=LeaseState.JOB,
+        jobkey=jobkey,
+        run_set_id=run_set_id,
+        mem_gb=mem_gb,
+        pid=pid,
+        start=start,
+        boot_id=boot_id,
+        reserve_gb=0.0,
+        started_at=now,
+    )
+
+
+def young_job_mib(
+    packed: Mapping[int, Sequence[Lease]], now: float, warmup_s: float
+) -> dict[int, int]:
+    """Memory of packed jobs still loading, per GPU.
+
+    A job counts with its full `mem_gb` until `warmup_s` after its start:
+    nvidia-smi shows its memory only once it has allocated it.
+
+    Args:
+        packed: Packed JOB leases per GPU.
+        now: NFS server time.
+        warmup_s: Seconds after its start a job counts as loading.
+    """
+    out: dict[int, int] = {}
+    for g, jobs in packed.items():
+        mib = sum(
+            int(lz.mem_gb * 1024)
+            for lz in jobs
+            if lz.started_at is not None and now - lz.started_at < warmup_s
+        )
+        if mib:
+            out[g] = mib
+    return out
 
 
 def end_job(lease: Lease, now: float) -> Lease | None:
@@ -177,7 +250,7 @@ def hold_expired(lease: Lease, now: float) -> bool:
 
 
 def job_lease_pids(
-    leases: Mapping[int, Lease], run_set_id: str, jobkey: str = ""
+    leases: Iterable[Lease], run_set_id: str, jobkey: str = ""
 ) -> list[tuple[int, str]]:
     """Runner PIDs of JOB leases that a cancel of `run_set_id` covers.
 
@@ -188,7 +261,7 @@ def job_lease_pids(
         `(pid, jobkey)` per matching lease, one per runner PID.
     """
     out: dict[int, str] = {}
-    for lz in leases.values():
+    for lz in leases:
         if lz.state is not LeaseState.JOB or not lz.pid or lz.jobkey is None:
             continue
         if lz.run_set_id != run_set_id:

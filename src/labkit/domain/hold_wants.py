@@ -6,7 +6,7 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
-from labkit.domain.allocate import GpuRequest, allocate
+from labkit.domain.allocate import NO_PACKING, GpuRequest, Packing, allocate
 from labkit.domain.fleet import Defaults, GpuSample, GpuState, NodePolicy
 from labkit.domain.leases import Lease, LeaseError, new_hold
 from labkit.domain.schedule import HoldRequestError, hold_spec
@@ -147,6 +147,7 @@ def qualifying_gpus(
     leases: Mapping[int, Lease],
     samples: Mapping[int, GpuSample],
     reserved: Collection[int] = (),
+    packing: Packing = NO_PACKING,
 ) -> dict[int, bool]:
     """GPUs the request could hold now, most preferred first.
 
@@ -160,6 +161,8 @@ def qualifying_gpus(
         leases: This user's leases on the node, by GPU index.
         samples: Latest reading per GPU index.
         reserved: GPUs kept for a waiting job; never held.
+        packing: This user's packed jobs on the node; their GPUs are never
+            held.
 
     Returns:
         Per GPU, whether other users occupy it.
@@ -172,11 +175,15 @@ def qualifying_gpus(
             if g in want.granted:
                 continue
             one = replace(want.request, explicit=(g,))
-            alloc = allocate(uncapped, view, leases, one, samples)
+            alloc = allocate(uncapped, view, leases, one, samples, packing)
             if alloc.ok:
                 out[g] = bool(alloc.shared)
         return out
-    while (alloc := allocate(uncapped, view, leases, want.request, samples)).ok:
+    while (
+        alloc := allocate(
+            uncapped, view, leases, want.request, samples, packing
+        )
+    ).ok:
         (g,) = alloc.gpus
         out[g] = bool(alloc.shared)
         view[g] = GpuState.MINE
@@ -197,7 +204,7 @@ def grants(
         qualifying: GPUs that qualify now, most preferred first.
         before: GPUs that qualified for it on the previous pass.
         policy: The node's policy.
-        leased: This user's leases on the node, holds and jobs.
+        leased: GPUs this user's holds and jobs use on the node.
     """
     room = want.count - len(want.granted)
     if policy.max_gpus is not None:

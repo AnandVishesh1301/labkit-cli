@@ -1,6 +1,6 @@
 [project]
 name = "labkit"
-version = "0.1.0"
+version = "0.2.0"
 description = "Single-user GPU job scheduler for shared nodes that have no cluster scheduler."
 readme = "README.md"
 license = "MIT"

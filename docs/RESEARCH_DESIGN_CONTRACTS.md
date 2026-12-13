@@ -66,10 +66,13 @@ outputs:
 - **Identity gate**: on a done cell, recompute `run_identity`; equal -> skip; different
   -> **raise** (never silently reuse or overwrite).
 - **Long cells** checkpoint periodically and resume from the last valid checkpoint.
-- **Time limit and cancel**: on a time limit (`time_limit_h` of the stage) or a cancel
-  the job gets SIGTERM and 60 s to save, then SIGKILL. Trap SIGTERM and save. Exit
-  code 124 means time limit: the attempt counts, and the retry resumes from the
-  checkpoint.
+- **Time limit, cancel and yield**: on a time limit (`time_limit_h` of the stage), a
+  cancel or a yield (a `borrow` job giving its GPUs back, or `lab pause --now`) the
+  job gets SIGTERM and 60 s to save, then SIGKILL. Trap SIGTERM and save. Exit code
+  124 means time limit: the attempt counts, and the retry resumes from the
+  checkpoint. A yield uses no attempt; the job starts again later and resumes from
+  the checkpoint, so a job that may yield checkpoints often and atomically (write,
+  then rename or mark complete) and resumes only from a complete checkpoint.
 - **Run-set level**: `lab submit` refuses to mix a launch whose code SHA, uv.lock, spec or
   project differ from the stored card; re-pin only via `lab reconcile --new-sha`
   (audited, affects not-yet-started jobs only). Never retrain finished cells by
@@ -85,6 +88,7 @@ outputs:
 | 0 | done | dependents may start |
 | 2 | gate / contract failure (bad input, failed check) | final; dependents blocked; alert |
 | 75 | temporary (GPU contended, transient IO) | requeue without consuming an attempt |
+| -10 | set by the runner: the job yielded (whatever it exited with) | pending again at once; no attempt used |
 | 124 | set by the runner: the attempt reached the stage's `time_limit_h` | as `other` |
 | 137 | set by labd or `lab takeover`: the runner died or its node went down | as `other` |
 | other | failure | retry up to `max_attempts` with backoff, then final + alert |

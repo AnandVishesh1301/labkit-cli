@@ -2,24 +2,38 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping
+import itertools
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from labkit.domain.allocate import Allocation, GpuRequest, allocate
+from labkit.domain.allocate import (
+    NO_PACKING,
+    Allocation,
+    GpuRequest,
+    Packing,
+    allocate,
+)
 from labkit.domain.fleet import Defaults, GpuSample, GpuState, NodePolicy
 from labkit.domain.jobs import (
     EXIT_CANCELLED,
     EXIT_OK,
+    EXIT_YIELDED,
     Job,
     JobState,
     Requirements,
 )
-from labkit.domain.leases import Lease, LeaseState, job_lease_pids
+from labkit.domain.leases import (
+    Lease,
+    LeaseState,
+    job_lease_pids,
+    young_job_mib,
+)
 
 HEAVY_WAIT_S = 900.0
 CIRCUIT_BREAKER = 5
 NODE_SILENT_S = 600.0  # heartbeat age at which a node counts as silent
+LEND_COOLDOWN_S = 600.0  # quiet time a lendable GPU needs before a borrow
 
 
 def node_eligible(job: Job, policy: NodePolicy) -> bool:
@@ -34,9 +48,35 @@ def node_eligible(job: Job, policy: NodePolicy) -> bool:
             return False
         if r.min_vram_gb > policy.vram_gb:
             return False
+        if r.borrow:
+            return r.gpus <= len(policy.lendable)
         if r.gpus > len(policy.gpus) and not r.allow_forbidden:
             return False
     return True
+
+
+def packs(r: Requirements, policy: NodePolicy) -> bool:
+    """Whether a job runs packed on this node (see `Requirements.packable`).
+
+    A node with `max_jobs_per_gpu` 1 packs nothing: every job keeps its GPUs.
+    """
+    return r.packable and policy.max_jobs_per_gpu > 1
+
+
+def packing_view(
+    packed: Mapping[int, Sequence[Lease]], now: float, warmup_s: float
+) -> Packing:
+    """The allocator's view of this user's packed jobs on a node.
+
+    Args:
+        packed: Packed JOB leases per GPU.
+        now: NFS server time.
+        warmup_s: The fleet's `pack_warmup_s`.
+    """
+    return Packing(
+        jobs={g: len(jobs) for g, jobs in packed.items() if jobs},
+        loading_mib=young_job_mib(packed, now, warmup_s),
+    )
 
 
 def candidate_order(job: Job) -> tuple[int, str]:
@@ -112,12 +152,14 @@ def reserve_window(
     leases: Mapping[int, Lease],
     waiting_since: Mapping[tuple[str, str], float],
     now: float,
+    packed: Collection[int] = (),
 ) -> tuple[Reservation | None, dict[tuple[str, str], float]]:
     """Reserve a window for the first multi-GPU job that waited too long.
 
     A job qualifies after HEAVY_WAIT_S if a window would fit it once this
     user's processes without a lease are gone; its holds count as usable
-    when the job may take them.
+    when the job may take them. GPUs with packed jobs are not usable. A
+    borrowing job never reserves: it waits for other users, not for jobs.
 
     Args:
         jobs: Waiting jobs in scheduling order.
@@ -127,20 +169,23 @@ def reserve_window(
         waiting_since: When each multi-GPU job, as `(run_set_id, jobkey)`,
             was first seen waiting.
         now: Current time, on the clock of `waiting_since`.
+        packed: GPUs that carry packed jobs of this user.
 
     Returns:
         The reservation, or None, and the first-seen time of every
         multi-GPU job reached that `waiting_since` does not have yet.
     """
     optimistic = {
-        g: GpuState.FREE if s is GpuState.MINE and g not in leases else s
+        g: GpuState.FREE
+        if s is GpuState.MINE and g not in leases and g not in packed
+        else s
         for g, s in states.items()
     }
     held = {g: lz for g, lz in leases.items() if lz.state is LeaseState.HELD}
     first_seen: dict[tuple[str, str], float] = {}
     for job in jobs:
         r = job.requirements
-        if r.gpus < 2:
+        if r.gpus < 2 or r.borrow:
             continue
         ident = (job.run_set_id, job.jobkey)
         first = waiting_since.get(ident)
@@ -159,13 +204,16 @@ def reserve_window(
     return None, first_seen
 
 
-def job_request(r: Requirements, share_reserve_gb: float) -> GpuRequest:
+def job_request(
+    r: Requirements, share_reserve_gb: float, pack: bool = False
+) -> GpuRequest:
     """What a GPU job asks the allocator for.
 
     Args:
         r: The job's requirements.
         share_reserve_gb: Memory a shared GPU must have unused on top of
             the job's `gpu_mem_gb`.
+        pack: The job runs packed (`packs`).
     """
     return GpuRequest(
         count=r.gpus,
@@ -175,6 +223,9 @@ def job_request(r: Requirements, share_reserve_gb: float) -> GpuRequest:
         allow_forbidden=r.allow_forbidden,
         share=r.share,
         need_mib=int((r.gpu_mem_gb + share_reserve_gb) * 1024),
+        pack=pack,
+        pack_mib=int(r.gpu_mem_gb * 1024) if pack else 0,
+        borrow=r.borrow,
     )
 
 
@@ -186,10 +237,14 @@ def place_job(
     samples: Mapping[int, GpuSample],
     reservation: Reservation | None,
     share_reserve_gb: float,
+    packing: Packing = NO_PACKING,
+    cooling: Collection[int] = (),
 ) -> Allocation:
     """Pick GPUs a waiting GPU job can start on now.
 
-    GPUs reserved for another job count as busy.
+    GPUs reserved for another job count as busy, and so do the `cooling`
+    GPUs for a job that borrows. A job that `packs` may join GPUs carrying
+    only packed jobs of this user (`packing`).
     """
     view = dict(states)
     if reservation is not None and (job.run_set_id, job.jobkey) != (
@@ -198,12 +253,18 @@ def place_job(
     ):
         for g in reservation.gpus:
             view[g] = GpuState.BUSY_UNKNOWN
+    if job.requirements.borrow:
+        for g in cooling:
+            view[g] = GpuState.BUSY_UNKNOWN
     return allocate(
         policy,
         view,
         leases,
-        job_request(job.requirements, share_reserve_gb),
+        job_request(
+            job.requirements, share_reserve_gb, packs(job.requirements, policy)
+        ),
         samples,
+        packing,
     )
 
 
@@ -217,17 +278,109 @@ def mask_contended(
     }
 
 
+@dataclass(frozen=True)
+class YieldTarget:
+    """A runner whose job is to give its GPUs back.
+
+    Attributes:
+        pid: The runner.
+        gpus: The job's GPUs on this node.
+        taken: Those of its GPUs that other users' processes are on.
+        others: Other users' processes on `taken`.
+    """
+
+    pid: int
+    run_set_id: str
+    jobkey: str
+    gpus: tuple[int, ...]
+    taken: tuple[int, ...] = ()
+    others: int = 0
+
+
+def borrowers_to_yield(
+    leases: Mapping[int, Lease], others: Mapping[int, int]
+) -> list[YieldTarget]:
+    """Borrowing jobs that another user's processes have joined.
+
+    Args:
+        leases: This user's leases on the node, by GPU index.
+        others: Other users' processes per GPU that every sample of the
+            pass showed (`others_present`).
+
+    Returns:
+        One target per runner, sorted by PID.
+    """
+    by_runner: dict[int, list[Lease]] = {}
+    for lz in leases.values():
+        if lz.state is LeaseState.JOB and lz.borrow and lz.pid:
+            by_runner.setdefault(lz.pid, []).append(lz)
+    targets = []
+    for pid, lzs in sorted(by_runner.items()):
+        gpus = tuple(sorted(lz.gpu for lz in lzs))
+        taken = tuple(g for g in gpus if others.get(g, 0))
+        if taken:
+            targets.append(
+                YieldTarget(
+                    pid,
+                    lzs[0].run_set_id,
+                    lzs[0].jobkey or "",
+                    gpus,
+                    taken,
+                    sum(others[g] for g in taken),
+                )
+            )
+    return targets
+
+
+def pause_targets(
+    runners: Mapping[int, tuple[str, str, int]],
+    leases: Mapping[int, Lease],
+    run_set_id: str,
+    packed: Mapping[int, Sequence[Lease]],
+) -> list[YieldTarget]:
+    """Runners of `run_set_id` that `lab pause --now` stops.
+
+    Args:
+        runners: `(run_set_id, jobkey, cpus)` per tracked runner PID.
+        leases: This user's leases on the node, by GPU index.
+        run_set_id: The paused run-set.
+        packed: This user's packed JOB leases per GPU.
+
+    Returns:
+        One target per runner, sorted by PID.
+    """
+    gpus: dict[int, list[int]] = {}
+    for lz in itertools.chain(leases.values(), *packed.values()):
+        if lz.state is LeaseState.JOB and lz.pid:
+            gpus.setdefault(lz.pid, []).append(lz.gpu)
+    return [
+        YieldTarget(pid, run_set_id, key, tuple(sorted(gpus.get(pid, ()))))
+        for pid, key in cancel_targets(runners, leases, run_set_id, "", packed)
+    ]
+
+
+def cooling_gpus(others_seen: Mapping[int, float], now: float) -> set[int]:
+    """Lendable GPUs another user was on less than LEND_COOLDOWN_S ago.
+
+    Args:
+        others_seen: Last NFS server time per lendable GPU at which it had
+            another user's process.
+        now: NFS server time.
+    """
+    return {g for g, t in others_seen.items() if now - t < LEND_COOLDOWN_S}
+
+
 def next_fail_streak(streak: int, rc: int | None) -> int:
     """Consecutive failures of a run-set on this node after a runner ended.
 
-    A cancelled attempt leaves the count as it is.
+    A cancelled or yielded attempt leaves the count as it is.
 
     Args:
         streak: The count before this runner.
         rc: Exit code of the runner's attempt; None when it left no
             record.
     """
-    if rc == EXIT_CANCELLED:
+    if rc in (EXIT_CANCELLED, EXIT_YIELDED):
         return streak
     return 0 if rc == EXIT_OK else streak + 1
 
@@ -319,6 +472,7 @@ def cancel_targets(
     leases: Mapping[int, Lease],
     run_set_id: str,
     jobkey: str = "",
+    packed: Mapping[int, Sequence[Lease]] | None = None,
 ) -> list[tuple[int, str]]:
     """Runners a cancel of `run_set_id` (or one of its jobs) covers.
 
@@ -328,6 +482,7 @@ def cancel_targets(
             runners that are no longer tracked.
         run_set_id: The run-set to cancel.
         jobkey: Only this job ('' = every job of the run-set).
+        packed: This user's packed JOB leases per GPU, used as `leases`.
 
     Returns:
         `(pid, jobkey)` per runner, sorted by PID.
@@ -337,7 +492,10 @@ def cancel_targets(
         for pid, (rs, key, _cpus) in runners.items()
         if rs == run_set_id and (not jobkey or key == jobkey)
     }
-    for pid, key in job_lease_pids(leases, run_set_id, jobkey):
+    every = itertools.chain(
+        leases.values(), *(packed.values() if packed else ())
+    )
+    for pid, key in job_lease_pids(every, run_set_id, jobkey):
         targets.setdefault(pid, key)
     return sorted(targets.items())
 

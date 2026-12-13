@@ -1,11 +1,11 @@
-"""Runners of one node's jobs: adoption, reaping and cancellation."""
+"""Runners of one node's jobs: adoption, reaping, cancellation, yields."""
 
 from __future__ import annotations
 
 import shutil
 import signal
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from labkit.daemon.node import Node
@@ -16,10 +16,12 @@ from labkit.domain.jobs import (
     EXIT_CANCELLED,
     EXIT_LOST,
     EXIT_RETRY,
+    EXIT_YIELDED,
     Job,
 )
 from labkit.domain.leases import Lease
 from labkit.domain.schedule import (
+    YieldTarget,
     breaker_trips,
     cancel_targets,
     next_fail_streak,
@@ -30,6 +32,7 @@ from labkit.io.proc_io import (
     kill_tree,
     module_args,
     signal_group,
+    signal_process,
     starttime,
 )
 from labkit.io.queue_io import QueueStore, open_queues, orphan_claim_age
@@ -51,6 +54,8 @@ class Lifecycle:
         runners: `(run_set_id, jobkey, cpus)` per runner PID.
         cancels: `[first cancel time, start, boot_id]` per cancelled runner
             PID; kept in `cancels.json` so it survives a labd re-exec.
+        yields: `[yield time, start, boot_id]` per runner asked to yield;
+            kept in `yields.json`.
         fail_streak: Consecutive failed runners per run-set.
         contended: Local time until which a GPU counts as busy because a
             job found it contended.
@@ -64,12 +69,8 @@ class Lifecycle:
         self.fail_streak: dict[str, int] = {}
         self.contended: dict[int, float] = {}
         self.unclaimed: dict[int, int | None] = {}
-        self.cancels: dict[int, list[Any]] = {
-            int(k): v
-            for k, v in (
-                read_json_or_none(node.ndir / "cancels.json") or {}
-            ).items()
-        }
+        self.cancels = _load_signalled(node, "cancels.json")
+        self.yields = _load_signalled(node, "yields.json")
 
     def adopt(self) -> None:
         """Track this node's live runners that an earlier labd started.
@@ -178,7 +179,13 @@ class Lifecycle:
     def _finalize_dead(
         self, store: QueueStore, key: str, own: dict[str, Any], now: float
     ) -> None:
-        rc = EXIT_CANCELLED if own.get("pid") in self.cancels else EXIT_LOST
+        pid = own.get("pid")
+        if pid in self.cancels:
+            rc = EXIT_CANCELLED
+        elif pid in self.yields:
+            rc = EXIT_YIELDED
+        else:
+            rc = EXIT_LOST
         finalize_lost(store, self.node.bus, key, own, now, rc)
 
     def _runner_finished(self, rs: str, key: str) -> None:
@@ -211,7 +218,11 @@ class Lifecycle:
             )
 
     def cancel(
-        self, body: dict[str, Any], leases: Mapping[int, Lease], now: float
+        self,
+        body: dict[str, Any],
+        leases: Mapping[int, Lease],
+        now: float,
+        packed: Mapping[int, Sequence[Lease]] | None = None,
     ) -> dict[str, Any]:
         """Serve a cancel request: SIGTERM the matching runners.
 
@@ -220,10 +231,11 @@ class Lifecycle:
             leases: This node's leases; their JOB entries reach runners
                 started before a labd re-exec that adoption missed.
             now: NFS server time.
+            packed: This node's packed JOB leases, used as `leases`.
         """
         run_set = body.get("run_set_id", "")
         targets = cancel_targets(
-            self.runners, leases, run_set, body.get("jobkey") or ""
+            self.runners, leases, run_set, body.get("jobkey") or "", packed
         )
         killed = []
         for pid, key in targets:
@@ -262,3 +274,73 @@ class Lifecycle:
         self.node.save(
             "cancels.json", {str(k): v for k, v in self.cancels.items()}
         )
+
+    def yield_jobs(
+        self, targets: Sequence[YieldTarget], cause: str, now: float
+    ) -> list[str]:
+        """Ask runners to yield (SIGUSR1) and record `job_yielded`.
+
+        A runner is asked once, and only while the job's claim names it
+        (node, PID, start time and boot id) and says it can yield; a
+        cancelled runner is not asked.
+
+        Args:
+            targets: The runners.
+            cause: `others` (other users joined its borrowed GPUs) or
+                `pause` (`lab pause --now`).
+            now: NFS server time.
+
+        Returns:
+            The jobkeys of the runners asked now.
+        """
+        asked = []
+        for t in targets:
+            if t.pid in self.yields or t.pid in self.cancels:
+                continue
+            store = QueueStore(self.node.bus.queue_dir(t.run_set_id))
+            own = store.owner(t.jobkey) or {}
+            if (
+                (own.get("node"), own.get("pid")) != (self.node.host, t.pid)
+                or not own.get("can_yield")
+                or not is_alive(t.pid, own.get("start"), own.get("boot_id"))
+                or not signal_process(t.pid, signal.SIGUSR1)
+            ):
+                continue
+            self.yields[t.pid] = [now, starttime(t.pid), self.node.boot]
+            self.node.emit(
+                EventKind.JOB_YIELDED,
+                run_set=t.run_set_id,
+                job=t.jobkey,
+                gpus=list(t.gpus),
+                attempt=store.attempts(t.jobkey)["attempt"] + 1,
+                ran_s=round(now - own.get("t", now)),
+                cause=cause,
+                taken=list(t.taken),
+                others=t.others,
+            )
+            asked.append(t.jobkey)
+        if asked:
+            self._save_yields()
+        return asked
+
+    def forget_yields(self) -> None:
+        """Forget the runners asked to yield that `reap` has seen end."""
+        alive = {
+            pid: v
+            for pid, v in self.yields.items()
+            if pid in self.runners or is_alive(pid, *v[1:])
+        }
+        if alive != self.yields:
+            self.yields = alive
+            self._save_yields()
+
+    def _save_yields(self) -> None:
+        self.node.save(
+            "yields.json", {str(k): v for k, v in self.yields.items()}
+        )
+
+
+def _load_signalled(node: Node, name: str) -> dict[int, list[Any]]:
+    """Runners recorded in `name` of the node dir, by PID."""
+    raw = read_json_or_none(node.ndir / name) or {}
+    return {int(k): v for k, v in raw.items()}

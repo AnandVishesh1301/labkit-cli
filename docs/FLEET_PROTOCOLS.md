@@ -5,8 +5,8 @@
 - **`labd`** (one per node, per user): started by cron every 5 min and at reboot
   (`lab bootstrap-local`), single instance via a flock in `/dev/shm/<user>-lab`. Every
   30 s: sample GPUs twice -> reconcile leases -> consume requests -> reap dead claims ->
-  mark ended run-sets -> schedule -> serve pending holds -> report silent nodes ->
-  publish node state. Runners and holders are detached and survive labd restarts.
+  yield borrowed GPUs -> mark ended run-sets -> schedule -> serve pending holds ->
+  report silent nodes -> publish node state. Runners and holders are detached and survive labd restarts.
   A pass in which `nvidia-smi` fails (`smi_failed`) does all of this except what
   needs GPU readings: hold requests wait, and no GPU job starts and no pending hold
   is granted.
@@ -14,8 +14,8 @@
   handoff), `lifecycle.py` (runners: adopt, reap, cancel); the decisions they take are
   pure functions in `src/labkit/domain/schedule.py`.
 - **runner** (one per job attempt): takes node-local GPU slot locks, ensures the venv for
-  this path namespace, runs the job nice'd from the code pin, ends it at its time limit,
-  decides retry, writes the result or releases the claim.
+  this path namespace, runs the job nice'd from the code pin, ends it at its time limit
+  or when asked to yield, decides retry, writes the result or releases the claim.
 - **holder** (one per held GPU): holds memory, shrinking when other processes grow into
   the reserve; exits on SIGTERM or TTL; holds the GPU slot lock.
 - **`lab`** CLI: everything else; status commands change no job or node state.
@@ -25,6 +25,8 @@
 ```
 nodes/<host>/{heartbeat,gpus,leases,jobs_running}.json, events.jsonl, labd.log, consumed/
 nodes/<host>/hold_wants.json          open pending hold requests of the node
+nodes/<host>/lendable.json            when each lendable GPU last had another user
+nodes/<host>/yields.json              runners asked to yield, until they end
 requests/<host>/<ts>_<id>.json        create-only; consumed by labd@<host>
 queue/<run_set_id>/{jobs,claims,results,attempts,logs}/, repin.json
 queue/<run_set_id>/meta.json          create-only at the first submit: submitted_at,
@@ -33,6 +35,7 @@ queue/<run_set_id>/override.json      priority and caps changed later (lab prior
 queue/<run_set_id>/slots/<scope>/<n>/<jobkey>   one running slot of a cap (mkdir = taken)
 queue/<run_set_id>/DONE               create-only end marker: {"counts": {"done": n,
                                       "failed": n, "blocked": n}, "t": <server time>}
+archive/<run_set_id>/                 an ended run-set's whole queue dir after `lab archive`
 pause/<run_set_id|ALL>
 clock/probe.<host>                    NFS server time
 ```
@@ -46,22 +49,33 @@ before the first job file; `override.json` is written only by the `lab` CLI. A r
 without `meta.json` counts as priority 0, submitted at time 0, no cap, no chain; its
 next `lab submit` writes one.
 
+`lab archive <rs>` renames `queue/<rs>/` to `archive/<rs>/` in one step, so labd's pass,
+`lab runs` and `lab status --runs` stop reading it; `lab runs --archived` and
+`lab ps <rs> --archived` read it there. It is refused unless the run-set has its `DONE`
+marker, no job is pending or running when its job files are read again, no claim lacks a
+result, and no queued run-set names it in `after`. A run-set id that is archived cannot be
+submitted again, and commands that change a run-set see only queued ones.
+
 ## Jobs
 
-1. `lab submit spec.yaml` (in the project's repo, on any node): pushed/committed SHA (or `--dev`), code
-   pin `.code_pins/<sha>` on NFS, venv per (uv.lock hash, namespace), `tests/unit` must
-   pass, run-set card, one create-only job file per cell, `cell.yaml` per cell.
+1. `lab submit spec.yaml` (in the project's repo, on any node): pushed/committed SHA (or `--dev`;
+   `--code-sha <sha>` pins that pushed commit instead of HEAD), code pin `.code_pins/<sha>`
+   on NFS, venv per (uv.lock hash, namespace), `tests/unit` must pass, run-set card, one
+   create-only job file per cell, `cell.yaml` per cell.
 2. Any node's labd claims an eligible job (`mkdir claims/<key>`), writes `owner.json`
    (node, runner pid, start time, boot id), spawns the runner.
-3. Runner exits: rc 0 / 2 / cancelled -> result; rc 75 -> requeue after 30 s (no
-   attempt used; the 20th rc 75 of a job is its result); other (a time limit, rc 124,
-   included) -> retry with backoff until `max_attempts`, then result + alert. After
-   an rc 75 the node counts the attempt's GPUs as busy for 10 min, so the job does
-   not go straight back to them.
+3. Runner exits: rc 0 / 2 / cancelled -> result; yielded (-10) -> pending again at
+   once, no attempt used, no limit (see Borrowed GPUs); rc 75 -> requeue after 30 s
+   (no attempt used; the 20th rc 75 of a job is its result); other (a time limit,
+   rc 124, included) -> retry with backoff until `max_attempts`, then result + alert.
+   After an rc 75 the node counts the attempt's GPUs as busy for 10 min, so the job
+   does not go straight back to them.
 4. Dependencies: `after:` stages wait for every job of the named stages to finish rc 0;
    a failed dependency marks dependents `blocked`.
 5. Dead runner (pid gone or new boot id) -> labd on *that* node finalizes it as rc 137
-   (as cancelled, never retried, if it died from a cancel).
+   (as cancelled, never retried, if it died from a cancel). The job itself gets SIGTERM
+   when its runner dies (`PR_SET_PDEATHSIG`, Linux), so it never runs on with nobody to
+   record it.
    Claims without `owner.json` older than 5 min are removed. Claims of other nodes are
    never taken by a labd; `lab takeover` gives up those of a node that stays down (see
    A node that stays down).
@@ -79,10 +93,11 @@ next `lab submit` writes one.
    handoff timeout) is pending again; cancel again. A cancelled job ends with exit
    code -15: `job_finished` and `job_cancelled` record it, `job_failed_final` does not.
 7. Circuit breaker: 5 consecutive failures of a run-set on one node -> `pause/<rs>` +
-   alert. An attempt that is retried counts as a failure; a requeue after rc 75 and a
-   cancel do not.
+   alert. An attempt that is retried counts as a failure; a requeue after rc 75, a
+   cancel and a yield do not.
 8. Big multi-GPU jobs waiting > 15 min get a node-local reservation of a contiguous
-   window (small jobs are kept off it). The wait is counted per (run-set, job).
+   window (small jobs are kept off it); borrowing jobs never do. The wait is counted
+   per (run-set, job).
 
 **Code pin.** `.code_pins/<sha>` is a detached git worktree of the project at the
 submitted commit, so it holds the committed files only. Two files are linked into it
@@ -241,6 +256,27 @@ back to the hold (new holder PID) when the job ends, if the TTL has time left. I
 holder does not exit in time the job is requeued (alert "handoff timeout"). Holds expire
 at their TTL (default 6 h, max 24 h) and count toward `max_gpus` where set.
 
+**Packing (several of your jobs on one GPU).** A job is *packable* when it uses one GPU,
+states its memory need (`gpu_mem_gb`) and does not take a held GPU (`use_held`). On a node
+whose `max_jobs_per_gpu` is above 1, labd places a packable job on a GPU that already
+carries only packed jobs of yours before it takes a fresh one, as long as fewer than
+`max_jobs_per_gpu` jobs run there and its `gpu_mem_gb` is unused. Unused means the
+GPU's free memory in the pass's last sample, less the `gpu_mem_gb` of each packed job
+on it that started less than `pack_warmup_s` (default 300 s) ago: nvidia-smi shows a
+job's memory only after it has loaded. Next to another user's processes a packed job
+also needs `share: true` and leaves `hold_share_reserve_gb` unused, as a shared job
+does. A fresh GPU is taken as for any job (idle, or shared with `share: true`). A job
+without `gpu_mem_gb`, a multi-GPU job and any job on a node with `max_jobs_per_gpu` 1
+keep their GPUs to themselves, and a GPU with packed jobs takes no hold, no handoff and
+no such job. Packed jobs have one JOB lease each, kept apart from the other leases
+(`packed` in `nodes/<host>/leases.json`, with `started_at`); a GPU is never in both.
+`max_gpus` counts GPUs, so jobs packed on one GPU count once. The runner of a packed
+job takes `gpu<g>.lock` shared plus one of `max_jobs_per_gpu` slot locks; a holder or a
+whole-GPU job takes `gpu<g>.lock` exclusively, so neither can start next to packed
+jobs. `lab status` shows `J3` for a GPU with three packed jobs (`--json`: `packed` per
+node), `lab holds` lists packed leases with `"packed": true`, `lab ps --json` gives each
+job's `gpus`, and `job_started` carries `packed`.
+
 **Shared jobs.** Jobs with `share: true` and `gpu_mem_gb: X` may start directly on GPUs
 where X + reserve is unused (no hold needed). They do not shrink, so set X to the job's
 real peak. Any job with `gpu_mem_gb` gets it as `LAB_GPU_MEM_GB` in its env, so
@@ -271,6 +307,53 @@ call `bin/lab` of the checkout by path and carry `LAB_ENV` when it was set at
 `~/.config/lab/nodes.yaml`, else `config/nodes.yaml` of the checkout; set
 `LAB_CONFIG` in the environment script, which cron-started processes source too.
 
+## Borrowed GPUs
+
+A node's `lendable` GPUs (fleet file; each must also be `forbidden`) are used only by
+jobs whose stage sets `borrow: true`, and such jobs use nothing else. `borrow` excludes
+`share`, `use_held`, `rehold` and `allow_forbidden`; a borrowing job is never packed.
+
+- **Placement.** A borrowing job starts on lendable GPUs that are FREE (as for any job)
+  and not cooling down. A lendable GPU cools down for `LEND_COOLDOWN_S` (600 s) after
+  every pass in which another user's process was on it, so a job does not restart
+  between the short runs of someone who is back a minute later. labd keeps the last
+  such time per GPU in `nodes/<host>/lendable.json`, so a restart does not forget it.
+  A borrowing job never reserves a window (Jobs, item 8): it waits for other users,
+  not for your jobs, and must not take the reservation of a multi-GPU job.
+- **Detection.** Every pass, after reaping, labd looks at the GPUs of its borrowing jobs
+  (JOB leases with `borrow`). A job yields when both samples of the pass show at least
+  one process of another user, or one not visible on the node, on any of its GPUs. A
+  pass without GPU readings (`smi_failed`) asks no borrowing job to yield and starts
+  nothing.
+- **Yield.** labd sends SIGUSR1 to the runner (its own process only, ownership checked)
+  and records `job_yielded` and the runner in `nodes/<host>/yields.json`, so a runner
+  is asked once, also across a labd restart, and only while the job's claim names it
+  (node, PID, start time, boot id) and has `can_yield` (runners started by a labd
+  that knows yields; older ones would die of the signal), never after a cancel of the
+  runner. The runner sends SIGTERM to the job's process group once and, if it is
+  still there `CANCEL_GRACE_S` (60 s) later, kills its tree (own processes only). Whatever the job's exit code, the attempt ends as a yield
+  (-10); its log gets the job's exit code and whether it was killed. A yield signal
+  that reaches the runner after its job has exited changes nothing; one that arrives
+  before the job started ends the attempt without starting it.
+- **Accounting.** A yielded attempt uses no attempt and no tempfail, has no backoff
+  (`not_before` = now) and no limit, and does not count for the circuit breaker; the
+  job's `yields` counter in `attempts/<job>.json` goes up by one. A cancel during a
+  yield wins and sends no second SIGTERM. A runner that dies while yielding is
+  finalized as a yield; labd forgets it only after its reap.
+- **Resume.** The job is pending again and starts, with the same GPU count, on any
+  lendable GPUs that qualify; the job resumes from its own checkpoint
+  (`docs/RESEARCH_DESIGN_CONTRACTS.md`, section 4).
+- **By hand.** `lab pause <rs> --now` pauses the run-set and sends a `yield` request to
+  every node; each labd asks the runners of that run-set to yield, as above, with
+  cause `pause`, whether they borrow or not. Each labd then counts the run-set as
+  paused for `PAUSE_SETTLE_S` (120 s), also while its NFS client does not show the new
+  pause file yet, so the yielded jobs do not start again at once. `lab pause <rs>
+  --resume` lets them start again, within 120 s of the `--now` once that has passed.
+
+Another user waits at most one pass (30 s), the second sample (`sample_gap_s`) and the
+grace (60 s) for a GPU a borrowing job is on, and meanwhile shares it with that job.
+While labd is down nothing yields; cron starts it again within 5 min.
+
 ## Events
 
 Every node has one append-only record of what happened on it,
@@ -283,8 +366,9 @@ append that fails is logged by its writer and dropped; it never stops a pass or 
 
 | Kind | Level | Written by | Fields |
 |---|---|---|---|
-| `job_started` | INFO | labd | `run_set`, `job`, `gpus`, `attempt`, `from_holds` (GPUs taken from holds), `shared` (GPUs shared with other users) |
-| `job_finished` | INFO | runner (labd for a dead runner, `lab takeover`) | `run_set`, `job`, `rc`, `attempt`, `duration_s`, `oom`, `final` (false when a retry or requeue follows) |
+| `job_started` | INFO | labd | `run_set`, `job`, `gpus`, `attempt`, `from_holds` (GPUs taken from holds), `shared` (GPUs shared with other users), `packed` (the job shares its GPU with other packed jobs of yours), `yields` (borrowing jobs only: earlier yields of the job) |
+| `job_finished` | INFO | runner (labd for a dead runner, `lab takeover`) | `run_set`, `job`, `rc`, `attempt`, `duration_s`, `oom`, `final` (false when a retry or requeue follows), `killed` (yielded attempts only: the job was killed after the grace) |
+| `job_yielded` | INFO | labd | `run_set`, `job`, `gpus`, `attempt`, `ran_s`, `cause` (`others`: other users joined its GPUs; `pause`: `lab pause --now`), `taken` (its GPUs with other users' processes), `others` (those processes) |
 | `job_retry` | INFO | runner | `run_set`, `job`, `rc`, `attempt`, `delay_s`, `oom` |
 | `job_requeued` | INFO | runner | `run_set`, `job`, `delay_s` (exit code 75) |
 | `job_failed_final` | ALERT | runner | `run_set`, `job`, `rc`, `oom`, `attempt`, `log` |
@@ -338,13 +422,17 @@ the text output appends to that job's line.
 
 | Risk | Mitigation |
 |---|---|
-| Two of your jobs or holds on one GPU | node-local flock slot locks + lease state; labd is the only spawner on its node |
+| Two of your jobs or holds on one GPU (beyond packing) | node-local flock locks + lease state: a holder or whole-GPU job locks the GPU exclusively, packed jobs share it and take one of `max_jobs_per_gpu` slots; labd is the only spawner on its node |
+| Packed jobs outgrow a GPU | each states `gpu_mem_gb`; a new one starts only while that much is unused after the memory of jobs started within `pack_warmup_s` |
 | Two nodes claim one job | atomic `mkdir` on the NFS server |
 | A cancel and a node want the same pending job | both `mkdir` its claim; a job the node got first is running when the cancel request, sent afterwards, reaches its labd |
 | Two nodes start jobs past a cap | one `mkdir` slot per running job; the loser releases its claim |
 | Two nodes report a run-set's end | create-only `DONE` marker; only its creator writes the event |
 | Requeue or submit while a run-set is being marked | they remove the marker after changing the queue; labd re-reads the jobs after creating it |
+| Requeue or submit while a run-set is being archived | `lab archive` checks the queue again after the rename and moves it back if a job reopened meanwhile; a requeue that runs after the rename finds no queue |
 | A pending hold and a job of yours want the same freed GPU | the pass schedules jobs first; a request needs the GPU to qualify on two passes |
+| Another user starts on a GPU a borrowing job is on | yield within one pass (both samples), SIGTERM, kill 60 s later; no job borrows that GPU until 10 min after the user's last process |
+| A borrowing job ends as it is asked to yield | a signal after its job exited changes nothing; a job that exits during the grace, also with rc 0, is queued again (its done-check makes the next attempt short) |
 | A node stays down with claimed jobs | `node_silent` alert; manual `lab takeover`, refused while the node sends heartbeats |
 | A runner survives the takeover of its claim | it writes nothing once the claim does not name it; its labd kills it |
 | NFS attribute caching | decisions use mkdir/link outcomes, not stat; atomic renames |
@@ -354,6 +442,7 @@ the text output appends to that job's line.
 | Clock skew | server time from probe mtime for TTLs and backoff (`lab doctor` checks skew) |
 | The machine you work from sleeps or disconnects | nothing runs there: labd, runners and holders are detached processes on the nodes, and cron restarts labd |
 | Stale code | immutable SHA pins; card invariants; audited `lab reconcile` |
+| Another tool pins the same commit | labkit's pin locks live in `.code_pins/.lab-locks/`, apart from lock files another tool may keep in `.code_pins/.locks/`; a lock path that is not a directory is an error, never a wait; a pin the other tool created meanwhile is accepted when it is at the requested SHA |
 | Stale data | sha256 + Hub revisions in `run_identity`; drift raises |
 | Concurrent venv builds | NFS mkdir lock per venv + ready marker |
 | Disk full | `min_free_disk_gb` guard (default 5 GB): below it labd admits no new jobs and alerts "low disk" |
@@ -372,8 +461,10 @@ the text output appends to that job's line.
 | block until a run-set ends | `lab wait <rs> [--timeout s] [--interval s]` (exit 0 ok, 1 failed or blocked, 124 timeout, 2 no queue) |
 | one run-set | `lab ps <rs> [--json]`, `lab logs <rs> <job>` |
 | pause / resume | `lab pause <rs> --reason ...` / `lab pause <rs> --resume` |
+| stop a run-set's running jobs now (queued again) | `lab pause <rs> --now` |
 | cancel | `lab cancel <rs> [--jobkey k]` |
 | retry failed | `lab requeue <rs>` |
+| tidy ended run-sets | `lab archive <rs>`; read later with `lab runs --archived`, `lab ps <rs> --archived` |
 | jobs of a node that is down | `lab takeover <node> --reason ... [--run-set rs] [--dry-run]` (exit 1 while the node sends heartbeats) |
 | re-pin | `lab reconcile <rs> --project p --new-sha <sha> --reason ... --dry-run` |
 | hold / release | `lab hold --node n --gpus 4,5 --mem-gb 70 [--ttl-h 6] [--label l]`, `lab release --node n [--gpus ..]` |

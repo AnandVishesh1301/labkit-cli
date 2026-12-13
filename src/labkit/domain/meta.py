@@ -157,3 +157,31 @@ def chain_gate(
         if not waiting and (pending or running):
             waiting = f"after {a.run_set}: {pending} pending, {running} running"
     return ChainGate(False, waiting)
+
+
+def archive_refusal(
+    run_set_id: str,
+    ended: bool,
+    open_jobs: bool,
+    live_claims: Sequence[str],
+    waited_for_by: Sequence[str],
+) -> str:
+    """Why a run-set may not move to the archive ('' = it may).
+
+    Args:
+        run_set_id: The run-set.
+        ended: It carries the end marker (`DONE`).
+        open_jobs: One of its jobs is pending or running when its job files
+            are read again.
+        live_claims: Its claimed jobs that have no result.
+        waited_for_by: Queued run-sets that name it in `after`.
+    """
+    if not ended:
+        return f"{run_set_id} has not ended (no DONE marker)"
+    if open_jobs:
+        return f"{run_set_id} has pending or running jobs"
+    if live_claims:
+        return f"{run_set_id} has live claims: {', '.join(live_claims)}"
+    if waited_for_by:
+        return f"{', '.join(waited_for_by)} wait for {run_set_id}"
+    return ""

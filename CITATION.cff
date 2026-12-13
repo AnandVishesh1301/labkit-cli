@@ -5,7 +5,7 @@ type: software
 authors:
   - family-names: Anand
     given-names: Vishesh
-version: 0.1.0
-date-released: 2026-12-04
+version: 0.2.0
+date-released: 2026-12-13
 license: MIT
 repository-code: "https://github.com/AnandVishesh1301/labkit-cli"

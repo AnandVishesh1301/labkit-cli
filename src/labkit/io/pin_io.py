@@ -18,6 +18,9 @@ from pathlib import Path
 from labkit.io.atomic_io import atomic_write_text, sha256_file, sha256_text
 
 PIN_DIR = ".code_pins"
+# Not ".locks": another tool may keep regular lock files there for the same
+# pins, and a directory lock cannot share a path with a file lock.
+PIN_LOCK_DIR = ".lab-locks"
 OVERLAYS = ("configs/paths/local.yaml", ".env")
 READY = ".lab_ready"
 
@@ -77,12 +80,19 @@ def nfs_lock(
             path.mkdir()
             break
         except FileExistsError:
+            if not path.is_dir():
+                raise PinError(
+                    f"lock {path} exists and is not a directory; another "
+                    "tool uses this path"
+                ) from None
             try:
                 age = time.time() - path.stat().st_mtime
             except FileNotFoundError:
                 continue
             if age > stale_s:
                 shutil.rmtree(path, ignore_errors=True)
+                if path.exists():
+                    raise PinError(f"cannot remove stale lock {path}") from None
                 continue
             if time.monotonic() > deadline:
                 raise PinError(f"timed out waiting for lock {path}") from None
@@ -94,15 +104,23 @@ def nfs_lock(
 
 
 def ensure_pin(repo: Path, sha: str) -> Path:
-    """Create (or verify) `<repo>/.code_pins/<sha>` as a detached worktree."""
+    """Create (or verify) `<repo>/.code_pins/<sha>` as a detached worktree.
+
+    Another tool may create the same pin at the same time; a pin
+    that appeared while `git worktree add` failed is accepted if it is at
+    `sha`.
+    """
     pin = repo / PIN_DIR / sha
-    with nfs_lock(repo / PIN_DIR / ".locks" / f"{sha}.lock"):
-        if pin.exists():
-            head = git(pin, "rev-parse", "HEAD")
-            if head != sha:
-                raise PinError(f"pin {pin} is at {head}, not {sha}")
-        else:
-            git(repo, "worktree", "add", "--detach", str(pin), sha)
+    with nfs_lock(repo / PIN_DIR / PIN_LOCK_DIR / f"{sha}.lock"):
+        if not pin.exists():
+            try:
+                git(repo, "worktree", "add", "--detach", str(pin), sha)
+            except PinError:
+                if not pin.exists():
+                    raise
+        head = git(pin, "rev-parse", "HEAD")
+        if head != sha:
+            raise PinError(f"pin {pin} is at {head}, not {sha}")
         for rel in OVERLAYS:
             src, dst = repo / rel, pin / rel
             if src.exists() and not dst.exists():

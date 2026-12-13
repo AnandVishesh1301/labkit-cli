@@ -17,6 +17,7 @@ class EventKind(enum.StrEnum):
     JOB_RETRY = "job_retry"
     JOB_REQUEUED = "job_requeued"
     JOB_CANCELLED = "job_cancelled"
+    JOB_YIELDED = "job_yielded"
     JOB_FAILED_FINAL = "job_failed_final"
     JOB_OOM_RETRY = "job_oom_retry"
     JOB_TIME_LIMIT = "job_time_limit"

@@ -23,6 +23,13 @@ defaults:
   hold_ttl_default_h: 6       # lifetime of a hold when --ttl-h is not given
   hold_ttl_max_h: 24          # largest --ttl-h accepted
   hold_share_reserve_gb: 8    # memory every hold and shared job leaves unused on a GPU
+  # Packing: a one-GPU job that states its memory need (`gpu_mem_gb`) may
+  # share a GPU with other such jobs of yours, up to max_jobs_per_gpu jobs
+  # and only while its `gpu_mem_gb` is unused there. A job's `gpu_mem_gb`
+  # counts as taken for pack_warmup_s seconds after its start, before
+  # nvidia-smi shows it. 1 packs nothing; a node may override it.
+  max_jobs_per_gpu: 1
+  pack_warmup_s: 300
 
 # One entry per node, named by its short hostname (`hostname -s`).
 nodes:
@@ -36,8 +43,12 @@ nodes:
     gpus: [0, 1, 2, 3]        # GPU indices labkit may use (nvidia-smi order)
     prefer: [2, 3]            # used first; default: all of `gpus`
     forbidden: []             # never used unless a request says allow_forbidden
+    # Forbidden GPUs that jobs with `borrow: true` may use while no other
+    # user is on them; such a job stops and waits when another user arrives.
+    lendable: []
     nvlink_groups: [[0, 1], [2, 3]]   # multi-GPU jobs are placed inside one group when possible
     max_gpus: null            # most GPUs your jobs and holds use at once; null = no cap
+    max_jobs_per_gpu: 8       # packed jobs of yours per GPU (overrides `defaults`)
     # Node-local directory for heavy outputs and for the disk-space check;
     # null when the node has none (the home is checked instead).
     local: /scratch/<user>

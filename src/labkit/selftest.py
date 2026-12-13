@@ -2,6 +2,7 @@
 
 Stage `gpu`: matmul for `seconds` on the assigned device (CPU if none),
 write `metrics.json` (NFS cell dir) and a small heavy file (local cell dir).
+`alloc_gib: G` keeps G GiB allocated on the device meanwhile (packing checks).
 Stage `verify`: read every `gpu` cell's metrics of the run-set and check
 them. `fail_on_attempt: N` makes attempt N exit 1 (exercises retries).
 """
@@ -30,6 +31,11 @@ def run_gpu(params: Mapping[str, Any], local: str) -> dict[str, Any]:
     if dev == "cuda":
         torch.cuda.reset_peak_memory_stats()
     n = int(params.get("size", 1024))
+    pad = torch.empty(
+        int(float(params.get("alloc_gib", 0)) * 1024**3),
+        dtype=torch.uint8,
+        device=dev,
+    )
     x = torch.randn(n, n, device=dev)
     t0, iters = time.monotonic(), 0
     while time.monotonic() - t0 < float(params.get("seconds", 5)):
@@ -37,6 +43,7 @@ def run_gpu(params: Mapping[str, Any], local: str) -> dict[str, Any]:
         iters += 1
     if dev == "cuda":
         torch.cuda.synchronize()
+    del pad
     metrics = {
         "device": torch.cuda.get_device_name(0) if dev == "cuda" else "cpu",
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),

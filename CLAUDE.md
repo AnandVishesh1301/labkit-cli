@@ -58,8 +58,8 @@ worktree, not in the checkout the nodes run from.
   job or node state.
 - Runners and holders are detached and must keep working across a `labd` restart.
 - GPU choice for jobs, holds and pending holds goes through `allocate()` in
-  `domain/allocate.py` (`gpus`, `forbidden`, `max_gpus`, sharing). Extend it rather
-  than adding a separate check elsewhere.
+  `domain/allocate.py` (`gpus`, `forbidden`, `max_gpus`, sharing, packing). Extend
+  it rather than adding a separate check elsewhere.
 - The fleet file is read key by key in `build_fleet()` (`domain/fleet.py`); a key it
   does not read is ignored. A new fleet key needs a field there, a check where it
   applies, and a line in `config/nodes.example.yaml`.

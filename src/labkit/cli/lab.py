@@ -28,6 +28,7 @@ from labkit.io.bus_io import HOLD_WANTS_FILE, Bus
 from labkit.io.env_io import LabPaths, hostname, labkit_root, load_fleet
 from labkit.io.pin_io import PinError
 from labkit.io.queue_io import QueueStore, list_run_sets, reopen
+from labkit.workflows.archive import ArchiveError, archive_run_set
 from labkit.workflows.bootstrap import (
     LauncherError,
     install_cron,
@@ -57,6 +58,7 @@ LEASE_KEYS = (
     "expires_at",
 )
 REFUSALS = (
+    ArchiveError,
     FleetConfigError,
     InitError,
     PinError,
@@ -115,7 +117,8 @@ def _node_status(bus: Bus, host: str, now: float) -> dict[str, Any]:
     nd = bus.node_dir(host)
     hb = read_json_or_none(nd / "heartbeat.json") or {}
     gpus = (read_json_or_none(nd / "gpus.json") or {}).get("gpus", [])
-    leases = (read_json_or_none(nd / "leases.json") or {}).get("leases", {})
+    saved = read_json_or_none(nd / "leases.json") or {}
+    leases, packed = saved.get("leases", {}), saved.get("packed", {})
     jobs = (read_json_or_none(nd / "jobs_running.json") or {}).get("jobs", [])
     age = now - hb.get("server_t", 0)
     return {
@@ -126,6 +129,7 @@ def _node_status(bus: Bus, host: str, now: float) -> dict[str, Any]:
         "error": hb.get("error", ""),
         "gpus": gpus,
         "leases": leases,
+        "packed": packed,
         "jobs": jobs,
         "cpu_used": hb.get("cpu_used"),
         "max_cpu": hb.get("max_cpu_threads"),
@@ -144,7 +148,8 @@ def cmd_status(a: argparse.Namespace) -> int:
     sym = {"free": ".", "mine": "M", "foreign": "X", "busy_unknown": "?"}
     print(
         f"{'NODE':10} {'LABD':6} {'GPUS':48} HOLDS/JOBS\n"
-        "  (. free, M mine, X other user, ? busy, H held, J my job; [n] usable)"
+        "  (. free, M mine, X other user, ? busy, H held, J my job, "
+        "J3 three packed jobs of mine; [n] usable)"
     )
     for h in nodes:
         s = _node_status(bus, h, now)
@@ -154,6 +159,8 @@ def cmd_status(a: argparse.Namespace) -> int:
             if g["index"] in {int(k) for k in s["leases"]}:
                 st = s["leases"][str(g["index"])]["state"]
                 c = "H" if st == "held" else "J"
+            elif s["packed"].get(str(g["index"])):
+                c = f"J{len(s['packed'][str(g['index'])])}"
             cells.append(
                 f"[{g['index']}{c}]" if g["usable"] else f" {g['index']}{c} "
             )
@@ -184,14 +191,17 @@ def cmd_status(a: argparse.Namespace) -> int:
     return 0
 
 
-def _run_rows(bus: Bus) -> list[dict[str, Any]]:
+def _run_rows(bus: Bus, archived: bool = False) -> list[dict[str, Any]]:
     rows = []
-    for rs in list_run_sets(bus.root):
-        store = QueueStore(bus.queue_dir(rs))
+    for rs in list_run_sets(bus.root, archived):
+        store = QueueStore(
+            bus.archive_dir(rs) if archived else bus.queue_dir(rs)
+        )
         meta = store.meta()
         rows.append(
             {
                 "run_set": rs,
+                **({"archived": True} if archived else {}),
                 "paused": bus.pause_file(rs).exists(),
                 "priority": meta.priority,
                 "max_running": meta.max_running,
@@ -202,12 +212,12 @@ def _run_rows(bus: Bus) -> list[dict[str, Any]]:
     return rows
 
 
-def _runs(bus: Bus) -> None:
+def _runs(bus: Bus, archived: bool = False) -> None:
     print(
         f"\n{'RUN SET':40} {'PAUSED':6} {'PRIO':>4} "
         + " ".join(f"{s.value[:7]:>7}" for s in JobState)
     )
-    for row in _run_rows(bus):
+    for row in _run_rows(bus, archived):
         paused = "yes" if row["paused"] else ""
         print(
             f"{row['run_set']:40} {paused:6} {row['priority']:>4} "
@@ -219,9 +229,9 @@ def cmd_runs(a: argparse.Namespace) -> int:
     """Per run-set job-state counts."""
     bus = _bus()
     if a.json:
-        _print(_run_rows(bus))
+        _print(_run_rows(bus, a.archived))
     else:
-        _runs(bus)
+        _runs(bus, a.archived)
     return 0
 
 
@@ -233,13 +243,16 @@ def _job_rows(store: QueueStore) -> list[dict[str, Any]]:
         job = store.job(k)
         state = store.state(k, job, chain)
         own, res = store.owner(k), store.result(k)
+        att = store.attempts(k)
         waits = state in (JobState.PENDING, JobState.BLOCKED)
         rows.append(
             {
                 "job": k,
                 "state": state.value,
                 "node": (res or own or {}).get("node", ""),
-                "attempt": store.attempts(k)["attempt"],
+                "gpus": (res or own or {}).get("gpus", []),
+                "attempt": att["attempt"],
+                "yields": att.get("yields", 0),
                 "rc": None if res is None else res["rc"],
                 "max_running": meta.max_running,
                 "stage_max_running": meta.stage_max_running.get(job.stage),
@@ -260,10 +273,11 @@ def cmd_ps(a: argparse.Namespace) -> int:
         return 0
     for row in rows:
         rc = "" if row["rc"] is None else f"rc={row['rc']}"
+        yields = f"yields={row['yields']} " if row["yields"] else ""
         note = f" ({row['note']})" if row["note"] else ""
         print(
             f"{row['job']:50} {row['state']:8} {row['node']:10} "
-            f"att={row['attempt']} {rc}{note}"
+            f"att={row['attempt']} {yields}{rc}{note}"
         )
     return 0
 
@@ -297,7 +311,12 @@ def cmd_submit(a: argparse.Namespace) -> int:
     from labkit.workflows.submit import SubmitOptions, submit
 
     opts = SubmitOptions(
-        Path(a.spec), a.dev, a.no_tests, a.dry_run, tuple(a.after)
+        Path(a.spec),
+        a.dev,
+        a.no_tests,
+        a.dry_run,
+        tuple(a.after),
+        code_sha=a.code_sha,
     )
     _print(submit(opts))
     return 0
@@ -312,7 +331,12 @@ def cmd_reconcile(a: argparse.Namespace) -> int:
 
 
 def cmd_pause(a: argparse.Namespace) -> int:
-    """Pause (or resume) a run-set, or ALL."""
+    """Pause (or resume) a run-set, or ALL; `--now` also yields its jobs."""
+    if a.now and (a.resume or a.run_set == "ALL"):
+        print(
+            "lab pause: --now needs one run-set, no --resume", file=sys.stderr
+        )
+        return 2
     if not a.resume and a.run_set != "ALL" and _queued(a) is None:
         return EXIT_NO_QUEUE
     bus, host = _bus(), hostname()
@@ -323,17 +347,44 @@ def cmd_pause(a: argparse.Namespace) -> int:
     else:
         bus.pause(a.run_set, f"paused by {host} at {time.time()}: {a.reason}")
         kind = EventKind.RUN_SET_PAUSED
-        print(f"paused {a.run_set} (running jobs finish; nothing new starts)")
+        if a.now:
+            for h in load_fleet().nodes:
+                bus.submit_request(h, "yield", {"run_set_id": a.run_set})
+            print(
+                f"paused {a.run_set}; its running jobs stop (SIGTERM) and "
+                "are queued again without using an attempt"
+            )
+        else:
+            print(
+                f"paused {a.run_set} (running jobs finish; nothing new starts)"
+            )
     bus.append_event(host, kind, run_set=a.run_set, reason=a.reason)
     return 0
 
 
 def _queued(a: argparse.Namespace) -> QueueStore | None:
-    store = QueueStore(_bus().queue_dir(a.run_set))
+    bus = _bus()
+    archived = getattr(a, "archived", False)
+    store = QueueStore(
+        bus.archive_dir(a.run_set) if archived else bus.queue_dir(a.run_set)
+    )
     if store.jobkeys():
         return store
-    print(f"lab {a.cmd}: {a.run_set} has no queue", file=sys.stderr)
+    hint = (
+        " (it is archived: lab ps --archived)"
+        if not archived and bus.archive_dir(a.run_set).is_dir()
+        else ""
+    )
+    print(f"lab {a.cmd}: {a.run_set} has no queue{hint}", file=sys.stderr)
     return None
+
+
+def cmd_archive(a: argparse.Namespace) -> int:
+    """Move an ended run-set's queue to the archive."""
+    counts = archive_run_set(_bus(), a.run_set)
+    shown = " ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    print(f"archived {a.run_set} ({shown})")
+    return 0
 
 
 def _has_jobs(
@@ -481,16 +532,22 @@ def cmd_release(a: argparse.Namespace) -> int:
 def _lease_rows(bus: Bus) -> list[dict[str, Any]]:
     rows = []
     for h in load_fleet().nodes:
-        leases = (read_json_or_none(bus.node_dir(h) / "leases.json") or {}).get(
-            "leases", {}
-        )
-        for g, lz in sorted(leases.items(), key=lambda x: int(x[0])):
+        saved = read_json_or_none(bus.node_dir(h) / "leases.json") or {}
+        every = [
+            (int(g), lz, False) for g, lz in saved.get("leases", {}).items()
+        ] + [
+            (int(g), lz, True)
+            for g, jobs in saved.get("packed", {}).items()
+            for lz in jobs
+        ]
+        for g, lz, packed in sorted(every, key=lambda x: x[0]):
             rows.append(
                 {
                     "host": h,
-                    "gpu": int(g),
+                    "gpu": g,
                     "state": lz["state"],
                     "shared": lz.get("shared", False),
+                    "packed": packed,
                     **{k: lz.get(k) for k in LEASE_KEYS},
                 }
             )
@@ -649,11 +706,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sp.add_parser("runs", help="run-set job counts")
     s.add_argument("--json", action="store_true")
+    s.add_argument(
+        "--archived", action="store_true", help="archived run-sets instead"
+    )
     s.set_defaults(fn=cmd_runs)
 
     s = sp.add_parser("ps", help="jobs of a run-set")
     s.add_argument("run_set")
     s.add_argument("--json", action="store_true")
+    s.add_argument(
+        "--archived", action="store_true", help="read an archived run-set"
+    )
     s.set_defaults(fn=cmd_ps)
 
     s = sp.add_parser(
@@ -698,6 +761,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="start only when that run-set has ended; unless `:any`, its "
         "failed or blocked jobs block this run-set (repeatable)",
     )
+    s.add_argument(
+        "--code-sha",
+        metavar="SHA",
+        help="pin this pushed commit instead of the checkout's HEAD "
+        "(uncommitted changes of the checkout are ignored)",
+    )
     s.set_defaults(fn=cmd_submit)
 
     s = sp.add_parser(
@@ -714,6 +783,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("run_set")
     s.add_argument("--reason", default="")
     s.add_argument("--resume", action="store_true")
+    s.add_argument(
+        "--now",
+        action="store_true",
+        help="also stop its running jobs; they are queued again without "
+        "using an attempt",
+    )
     s.set_defaults(fn=cmd_pause)
 
     s = sp.add_parser("priority", help="set a run-set's priority")
@@ -741,6 +816,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("run_set")
     s.add_argument("--jobkey")
     s.set_defaults(fn=cmd_cancel)
+
+    s = sp.add_parser(
+        "archive",
+        help="move an ended run-set out of the queue",
+        description="Move an ended run-set's queue to the archive, so labd's "
+        "pass stops reading it. Refused while a job is pending or running, a "
+        "claim has no result, the run-set has no DONE marker, or a queued "
+        "run-set waits for it. Read it later with `lab runs --archived` and "
+        "`lab ps RUN_SET --archived`.",
+    )
+    s.add_argument("run_set")
+    s.set_defaults(fn=cmd_archive)
 
     s = sp.add_parser("requeue", help="re-run failed jobs")
     s.add_argument("run_set")

@@ -16,6 +16,7 @@ EXIT_OK = 0
 EXIT_GATE = 2  # gate/contract failure: never retried, dependents blocked
 EXIT_RETRY = 75  # EX_TEMPFAIL: GPU contended / admission failed; requeue
 EXIT_CANCELLED = -15
+EXIT_YIELDED = -10  # the job stopped to give its GPUs back; requeue
 EXIT_TIME_LIMIT = 124  # the runner ended the attempt at its time limit
 EXIT_LOST = 137  # the runner died, or its node was taken over
 CANCEL_GRACE_S = 60.0  # SIGTERM to SIGKILL, for a cancel and a time limit
@@ -42,6 +43,9 @@ class Requirements:
         share: May also start on GPUs other users occupy when `gpu_mem_gb`
             (plus the fleet's share reserve) of their memory is unused.
         gpu_mem_gb: GPU memory the job needs per GPU (required with share).
+            A one-GPU job that states it is packable (see `packable`).
+        borrow: Runs only on the nodes' `lendable` GPUs, while no other
+            user does, and yields them when another user arrives.
     """
 
     gpus: int = 0
@@ -58,6 +62,7 @@ class Requirements:
     allow_forbidden: bool = False
     share: bool = False
     gpu_mem_gb: float = 0.0
+    borrow: bool = False
 
     def __post_init__(self) -> None:
         if self.gpus < 0 or self.cpus < 1:
@@ -68,6 +73,29 @@ class Requirements:
             raise ValueError("explicit_gpus needs exactly one node")
         if self.explicit_gpus and len(self.explicit_gpus) != self.gpus:
             raise ValueError("explicit_gpus length must equal gpus")
+        if self.borrow and self.gpus < 1:
+            raise ValueError("borrow needs gpus >= 1")
+        if self.borrow and (
+            self.share or self.use_held or self.rehold or self.allow_forbidden
+        ):
+            raise ValueError(
+                "borrow excludes share, use_held, rehold and allow_forbidden"
+            )
+
+    @property
+    def packable(self) -> bool:
+        """Whether the job may share its GPU with other packable jobs of yours.
+
+        It must use one GPU, state its memory need (`gpu_mem_gb`), not take
+        a held GPU and not borrow. A job whose size is unknown keeps a whole
+        GPU.
+        """
+        return (
+            self.gpus == 1
+            and self.gpu_mem_gb > 0
+            and not self.use_held
+            and not self.borrow
+        )
 
     def job_env(self) -> dict[str, str]:
         """Env the job reads to size itself (`LAB_GPU_MEM_GB` when set)."""
@@ -107,7 +135,7 @@ class Job:
         d = asdict(self)
         d["env"] = dict(self.env)
         r = d["requirements"]
-        for k in ("share", "gpu_mem_gb"):
+        for k in ("share", "gpu_mem_gb", "borrow"):
             if not r[k]:
                 del r[k]
         for k in ("time_limit_h", "stall_after_min"):
@@ -200,6 +228,7 @@ class RetryDecision(enum.StrEnum):
     FINAL = "final"
     RETRY = "retry"
     RETRY_TEMPFAIL = "retry_tempfail"
+    RETRY_YIELD = "retry_yield"
 
 
 def retry_decision(
@@ -207,12 +236,15 @@ def retry_decision(
 ) -> RetryDecision:
     """Decide whether a finished attempt is final.
 
-    rc 0, the gate code 2 and cancellation are always final. rc 75 is
-    retried up to MAX_TEMPFAIL_RETRIES without consuming an attempt; other
-    failures are retried until `max_attempts` attempts were made.
+    rc 0, the gate code 2 and cancellation are always final. A yield is
+    always requeued without consuming an attempt. rc 75 is retried up to
+    MAX_TEMPFAIL_RETRIES without consuming an attempt; other failures are
+    retried until `max_attempts` attempts were made.
     """
     if rc in (EXIT_OK, EXIT_GATE, EXIT_CANCELLED):
         return RetryDecision.FINAL
+    if rc == EXIT_YIELDED:
+        return RetryDecision.RETRY_YIELD
     if rc == EXIT_RETRY:
         if tempfails < MAX_TEMPFAIL_RETRIES:
             return RetryDecision.RETRY_TEMPFAIL

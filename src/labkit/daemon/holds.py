@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from labkit.daemon.node import Node
-from labkit.domain.allocate import allocate
+from labkit.domain.allocate import Packing, allocate
 from labkit.domain.events import EventKind
 from labkit.domain.fleet import GpuSample, GpuState
 from labkit.domain.hold_wants import (
@@ -33,11 +33,13 @@ from labkit.domain.leases import (
     hold_expired,
     new_hold,
     start_job,
+    start_packed_job,
 )
 from labkit.domain.schedule import (
     HoldRequestError,
     hold_spec,
     holds_to_release,
+    packing_view,
 )
 from labkit.io.atomic_io import read_json_or_none
 from labkit.io.bus_io import HOLD_WANTS_FILE
@@ -61,15 +63,24 @@ class Holds:
     """This node's GPU leases and the holder processes behind its holds.
 
     Attributes:
-        leases: This user's lease per GPU index.
+        leases: This user's lease per GPU index: a hold, a handoff or a job
+            that has its GPUs to itself.
+        packed: This user's packed JOB leases per GPU index; a GPU is never
+            in both maps.
         wants: Open pending hold requests, oldest first.
         qualified: GPUs that qualified for each open request, by hold id,
             on the last pass.
     """
 
-    def __init__(self, node: Node, leases: dict[int, Lease]) -> None:
+    def __init__(
+        self,
+        node: Node,
+        leases: dict[int, Lease],
+        packed: dict[int, list[Lease]] | None = None,
+    ) -> None:
         self.node = node
         self.leases = leases
+        self.packed = packed if packed is not None else {}
         raw = read_json_or_none(node.ndir / HOLD_WANTS_FILE) or {}
         self.wants = [want_from_json(d) for d in raw.get("wants", [])]
         self.qualified: dict[str, frozenset[int]] = {}
@@ -108,8 +119,24 @@ class Holds:
             lease, pid=pid, start=starttime(pid), boot_id=self.node.boot
         )
 
+    def packing(self, now: float) -> Packing:
+        """The allocator's view of the packed jobs at NFS server time `now`."""
+        return packing_view(
+            self.packed, now, self.node.fleet.defaults.pack_warmup_s
+        )
+
+    def gpus_used(self) -> int:
+        """GPUs this user's holds and jobs use on the node."""
+        return len(self.leases) + len(self.packed)
+
     def reconcile(self, now: float) -> None:
         """Expire holds, end finished jobs (rehold if asked), drop dead ones."""
+        for g, jobs in list(self.packed.items()):
+            alive = [lz for lz in jobs if _alive(lz)]
+            if alive:
+                self.packed[g] = alive
+            else:
+                del self.packed[g]
         for g, lz in list(self.leases.items()):
             if lz.state is LeaseState.HELD:
                 if hold_expired(lz, now):
@@ -172,7 +199,12 @@ class Holds:
         except HoldRequestError as err:
             return {"ok": False, "error": str(err)}
         alloc = allocate(
-            self.node.policy, states, self.leases, spec.request, samples
+            self.node.policy,
+            states,
+            self.leases,
+            spec.request,
+            samples,
+            self.packing(now),
         )
         if not alloc.ok:
             return {"ok": False, "error": alloc.reason}
@@ -290,14 +322,20 @@ class Holds:
                 )
                 continue
             qualifying = qualifying_gpus(
-                want, self.node.policy, states, self.leases, samples, reserved
+                want,
+                self.node.policy,
+                states,
+                self.leases,
+                samples,
+                reserved,
+                self.packing(now),
             )
             granted = grants(
                 want,
                 qualifying,
                 before.get(want.hold_id, ()),
                 self.node.policy,
-                len(self.leases),
+                self.gpus_used(),
             )
             if granted:
                 self._start_holds(
@@ -392,9 +430,38 @@ class Holds:
         return True
 
     def record_job(
-        self, gpus: list[int], job: Job, pid: int, start: int | None
+        self,
+        gpus: list[int],
+        job: Job,
+        pid: int,
+        start: int | None,
+        packed_at: float | None = None,
     ) -> None:
-        """Lease `gpus` to the runner `pid` of `job`."""
+        """Lease `gpus` to the runner `pid` of `job`.
+
+        Args:
+            gpus: The job's GPUs.
+            job: The job.
+            pid: Its runner.
+            start: Start time of `pid`.
+            packed_at: NFS server time of the start of a job that runs
+                packed; None for a job that has its GPUs to itself.
+        """
+        if packed_at is not None:
+            for g in gpus:
+                self.packed.setdefault(g, []).append(
+                    start_packed_job(
+                        g,
+                        job.jobkey,
+                        pid,
+                        start,
+                        self.node.boot,
+                        job.run_set_id,
+                        job.requirements.gpu_mem_gb,
+                        packed_at,
+                    )
+                )
+            return
         for g in gpus:
             self.leases[g] = start_job(
                 self.leases.get(g),
@@ -404,6 +471,7 @@ class Holds:
                 start,
                 self.node.boot,
                 job.run_set_id,
+                job.requirements.borrow,
             )
 
     def _wait_released(self, gpus: tuple[int, ...]) -> bool:

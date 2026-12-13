@@ -35,7 +35,8 @@ by cron.
   can wait for earlier ones (train, then eval).
 - **Jobs go where there's room.** Each job starts on the first node with a GPU that's
   free enough, or, with `share: true`, on a GPU someone else is using that still has
-  enough memory free.
+  enough memory free. One-GPU jobs that state their memory need are packed: several
+  share one GPU while its memory lasts.
 - **Failures handled.** Retries with backoff, per-stage time limits (SIGTERM, then
   SIGKILL 60 s later) and an event when a job's log goes quiet.
 - **Ordering.** Priorities, caps on how many jobs run at once, and run-sets that wait
@@ -44,6 +45,9 @@ by cron.
   environment from `uv.lock` and runs your unit tests before anything is queued.
 - **GPU holds.** Keep a GPU for a later stage and hand it to the job when it's ready,
   or wait for one to free up.
+- **Borrowed GPUs.** Use GPUs kept for other people while nobody is on them. A
+  borrowing job steps aside as soon as someone starts there, and picks up again once
+  the GPU is free.
 - **One log for everything.** `lab events` merges every node's events. `status`, `ps`,
   `runs`, `holds` and `events` print JSON and `lab wait` blocks until a run-set ends,
   so scripts and coding agents can drive it.
@@ -178,12 +182,13 @@ stages:
 | `mem_gb` | 4 | host RAM estimate; recorded, not enforced |
 | `heavy` | false | needs a node with a `local` directory and `heavy_outputs` |
 | `share` | false | may start on a GPU another user occupies when `gpu_mem_gb` plus the reserve is unused |
-| `gpu_mem_gb` | 0 | GPU memory the job needs per GPU; required with `share`; passed to the job as `LAB_GPU_MEM_GB` |
+| `gpu_mem_gb` | 0 | GPU memory the job needs per GPU; required with `share`; passed to the job as `LAB_GPU_MEM_GB`. A one-GPU job that sets it may be packed with other such jobs of yours on one GPU (`max_jobs_per_gpu` in the fleet file); without it the job gets whole GPUs |
 | `use_held` | false | may take over GPUs you hold on that node |
 | `hold_label` | any | with `use_held`: only holds with this label |
 | `rehold` | false | give the GPUs back to the hold when the job ends |
 | `explicit_gpus` | none | exact GPU indices, as many as `gpus`; needs exactly one entry in `nodes` |
 | `allow_forbidden` | false | may use GPUs the fleet file lists as `forbidden` |
+| `borrow` | false | runs only on the fleet file's `lendable` GPUs while no other user is on them, and gives them back when one arrives (see Borrowing GPUs) |
 
 A job runs from the code pin with `PYTHONPATH=<pin>/src:<pin>` and gets its cell as
 `cell.yaml` (grid point and `params`). The pin holds the committed files only, plus
@@ -201,17 +206,18 @@ should write and how a job resumes.
 | Command | What it does |
 |---|---|
 | `lab status [--node N] [--runs] [--mem] [--json]` | nodes, GPUs, holds and running jobs |
-| `lab submit SPEC [--dev] [--no-tests] [--dry-run] [--after RUN_SET[:any]]` | pin the code, run unit tests, enqueue the jobs; `--after` waits for another run-set |
-| `lab runs [--json]` | job counts per run-set |
-| `lab ps RUN_SET [--json]` | the jobs of a run-set with state, node, attempt |
+| `lab submit SPEC [--dev] [--no-tests] [--dry-run] [--after RUN_SET[:any]] [--code-sha SHA]` | pin the code, run unit tests, enqueue the jobs; `--after` waits for another run-set; `--code-sha` pins that pushed commit instead of the checkout's HEAD |
+| `lab runs [--json] [--archived]` | job counts per run-set (`--archived`: the archived ones) |
+| `lab ps RUN_SET [--json] [--archived]` | the jobs of a run-set with state, node, attempt |
 | `lab logs RUN_SET JOB [--tail N]` | newest log of a job |
 | `lab wait RUN_SET [--timeout S] [--interval S]` | block until the run-set has ended; exit 0 ok, 1 failed or blocked, 124 timeout, 2 no queue |
 | `lab events [--run-set R] [--node N] [--kind K ...] [--level L] [--since T] [--follow] [--json]` | all nodes' events in time order |
-| `lab pause RUN_SET [--reason TEXT] [--resume]` | stop starting jobs of a run-set (`ALL` for every run-set); running jobs finish |
+| `lab pause RUN_SET [--reason TEXT] [--resume] [--now]` | stop starting jobs of a run-set (`ALL` for every run-set); running jobs finish, or with `--now` stop and are queued again without using an attempt |
 | `lab priority RUN_SET N` | change a queued run-set's priority |
 | `lab limit RUN_SET N [--stage S]` | change `max_running`; `0` or `none` removes the cap |
 | `lab cancel RUN_SET [--jobkey JOB]` | end the jobs that have not started; stop running ones (SIGTERM, SIGKILL after 60 s) |
 | `lab requeue RUN_SET [JOB ...]` | run the failed jobs, or the named ones, again |
+| `lab archive RUN_SET` | move an ended run-set's queue to `~/.lab/archive/`, out of labd's pass; refused while a job is pending or running, a claim has no result, or a queued run-set waits for it |
 | `lab reconcile RUN_SET --project P --new-sha SHA --reason TEXT [--dry-run]` | move the jobs that have not started to a new commit, recorded in the run-set card |
 | `lab takeover NODE --reason TEXT [--run-set R] [--dry-run]` | requeue the jobs claimed by a node that has been silent for 10 minutes |
 | `lab hold --node N (--gpus I,J \| --count K) --mem-gb G [--ttl-h H] [--label L] [--free-only] [--reserve-gb G] [--max-util P] [--pending-h H] [--allow-forbidden] [--wait-s S]` | hold GPUs on a node (next section) |
@@ -262,6 +268,37 @@ What labkit does to limit the cost of a hold to others:
 
 By default a hold may also go on a GPU that another user occupies, when the requested
 memory plus the reserve is unused there; `--free-only` restricts it to idle GPUs.
+
+## Borrowing GPUs
+
+Some GPUs belong to other people but sit idle a lot of the time. List them as
+`lendable` in the fleet file (they have to be `forbidden` too, so nothing else touches
+them), and a stage with `borrow: true` runs there, and only there:
+
+```yaml
+requirements: {gpus: 2, borrow: true}
+```
+
+- **Start.** A borrowing job takes lendable GPUs that are free and on which `labd` saw
+  no other user's process for the last 10 minutes. It keeps its GPUs to itself: no
+  packing, sharing or holds.
+- **Yield.** Every `labd` pass checks the GPUs of its borrowing jobs. When both
+  samples of a pass show another user's process on one of them, the job gets SIGTERM
+  and 60 s to save, and is killed if it is still there after that. A multi-GPU job
+  stops when any of its GPUs is taken.
+- **Back in the queue.** A yield is not a failure. The job is pending again without
+  using an attempt or waiting for a backoff, and starts again, with as many GPUs as
+  before, once they have had 10 quiet minutes. `lab ps` shows how often each job
+  yielded, and `lab events --kind job_yielded` lists every yield with the GPUs taken.
+- **Your side.** The job should save checkpoints as it goes and resume from the last
+  one when it starts (`docs/RESEARCH_DESIGN_CONTRACTS.md`, section 4). Work since the
+  last checkpoint is lost when it yields.
+
+`lab pause RUN_SET --now` stops a run-set's running jobs the same way by hand, and
+`lab pause RUN_SET --resume` lets them start again.
+
+The check runs every 30 s, so another user waits up to about a minute and a half for
+the GPU: one pass, the second sample and the 60 s to save.
 
 ## How it works
 
@@ -336,8 +373,9 @@ central ones:
 - **One user.** Every person runs their own `labd` and bus. Two labkit users on the
   same nodes see each other only as "another user's process"; there is no shared queue
   and no fairness between users.
-- **No preemption.** A running job is never stopped or moved to make room for another.
-  Priorities only order the jobs that are waiting.
+- **No preemption between your jobs.** A running job is never stopped or moved to make
+  room for another job of yours; priorities only order the jobs that are waiting. Only
+  a borrowing job stops by itself, to give its GPUs back to other users.
 - **A dead node is handled by hand.** No node takes over another node's jobs by itself,
   because a slow NFS mount looks like a dead node. `lab takeover` requeues them after
   you have confirmed that the node is down.
@@ -347,7 +385,7 @@ central ones:
   delays decisions but does not duplicate claims.
 - **GPU state is sampled.** A GPU counts as free after two `nvidia-smi` samples a few
   seconds apart. Another user can start a job on it a moment later; `share: true` jobs
-  do not shrink, so set `gpu_mem_gb` to the real peak.
+  and packed jobs do not shrink, so set `gpu_mem_gb` to the real peak.
 - **It runs from a checkout** under the shared home; `labd` follows the checkout's
   commit.
 

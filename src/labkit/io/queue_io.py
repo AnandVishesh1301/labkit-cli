@@ -11,6 +11,9 @@ Layout under `<bus>/queue/<run_set_id>/`:
     override.json             settings changed later (`lab priority`, `limit`)
     slots/<scope>/<n>/<jobkey>  atomic mkdir = one of a cap's running slots
     DONE                      create-only end marker: outcome counts and time
+
+`lab archive` renames an ended run-set's whole directory to
+`<bus>/archive/<run_set_id>/` (same layout), out of labd's pass.
 """
 
 from __future__ import annotations
@@ -40,6 +43,9 @@ from labkit.io.atomic_io import (
     read_json,
     read_json_or_none,
 )
+
+QUEUE = "queue"
+ARCHIVE = "archive"
 
 
 @dataclass(frozen=True)
@@ -117,6 +123,10 @@ class QueueStore:
         """Jobkeys that have a claim directory, sorted."""
         d = self.root / "claims"
         return sorted(os.listdir(d)) if d.is_dir() else []
+
+    def live_claims(self) -> list[str]:
+        """Claimed jobs that have no result yet."""
+        return [k for k in self.claimed_keys() if self.result(k) is None]
 
     def is_claimed(self, key: str) -> bool:
         """Whether a claim directory exists."""
@@ -232,14 +242,22 @@ class QueueStore:
 
     def chain(self, after: Sequence[After]) -> ChainGate:
         """Whether the run-sets this one waits for let its jobs start."""
-        queues = self.root.parent
         return chain_gate(
             after,
-            {
-                a.run_set: QueueStore(queues / a.run_set).summary()
-                for a in after
-            },
+            {a.run_set: self._upstream(a.run_set).summary() for a in after},
         )
+
+    def _upstream(self, run_set_id: str) -> QueueStore:
+        """Queue of a run-set this one waits for.
+
+        A queued run-set finds it next to itself. An archived one looks in
+        the archive first, then in the queue (`lab archive` refuses to move
+        a run-set that a queued one waits for).
+        """
+        sibling = self.root.parent / run_set_id
+        if self.root.parent.name != ARCHIVE or sibling.is_dir():
+            return QueueStore(sibling)
+        return QueueStore(self.root.parent.parent / QUEUE / run_set_id)
 
     @nfs_retry()
     def _take_slot(self, slot: str, key: str) -> bool:
@@ -372,6 +390,10 @@ class QueueStore:
             counts[state.value] += 1
         return counts if any(counts.values()) else None
 
+    def has_open_jobs(self) -> bool:
+        """Whether a job is pending or running, read from the job files."""
+        return self._outcomes() is None
+
     def is_done(self) -> bool:
         """Whether the run-set is marked as ended."""
         return (self.root / "DONE").exists()
@@ -419,12 +441,35 @@ def _rmdir_if_empty(d: Path) -> None:
             raise
 
 
-def list_run_sets(bus_root: Path) -> list[str]:
-    """Run-set ids that have a queue."""
-    d = bus_root / "queue"
+def list_run_sets(bus_root: Path, archived: bool = False) -> list[str]:
+    """Run-set ids that have a queue (or, with `archived`, an archived one)."""
+    d = bus_root / (ARCHIVE if archived else QUEUE)
     return (
         sorted(p.name for p in d.iterdir() if p.is_dir()) if d.is_dir() else []
     )
+
+
+def waiting_for(bus_root: Path, run_set_id: str) -> list[str]:
+    """Queued run-sets that name `run_set_id` in `after`."""
+    return [
+        rs
+        for rs in list_run_sets(bus_root)
+        if rs != run_set_id
+        and any(
+            a.run_set == run_set_id
+            for a in QueueStore(bus_root / QUEUE / rs).meta().after
+        )
+    ]
+
+
+def move_queue(src: Path, dst: Path) -> None:
+    """Rename a run-set's queue directory to `dst` (atomic on one mount).
+
+    Raises:
+        OSError: `dst` exists and is not empty, or `src` is gone.
+    """
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.rename(src, dst)
 
 
 def open_queues(bus_root: Path) -> Iterator[tuple[str, QueueStore]]:

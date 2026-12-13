@@ -50,6 +50,10 @@ class Bus:
         """Job queue of one run-set."""
         return self.root / "queue" / run_set_id
 
+    def archive_dir(self, run_set_id: str) -> Path:
+        """Queue of one run-set after `lab archive` moved it."""
+        return self.root / "archive" / run_set_id
+
     def pause_file(self, run_set_id: str) -> Path:
         """Pause sentinel of a run-set ('ALL' pauses every run-set)."""
         return self.root / "pause" / run_set_id

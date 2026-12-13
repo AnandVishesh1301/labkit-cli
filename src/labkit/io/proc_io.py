@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import itertools
 import os
 import signal
 import subprocess
-from collections.abc import Mapping, Sequence
+import sys
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from labkit.io.atomic_io import open_append
@@ -101,6 +103,41 @@ def spawn_detached(
             start_new_session=True,
         )
     return proc.pid
+
+
+PR_SET_PDEATHSIG = 1
+
+
+def parent_death_preexec() -> Callable[[], None] | None:
+    """A `preexec_fn` that sends the child SIGTERM when its parent exits.
+
+    Linux only (`prctl(PR_SET_PDEATHSIG)`); None elsewhere. The setting
+    survives `exec` of a program that is not set-user-ID. A parent that
+    already exited before the child set it is caught by comparing the
+    parent PID.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    libc = ctypes.CDLL(None, use_errno=True)
+    parent = os.getpid()
+
+    def preexec() -> None:
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+        if os.getppid() != parent:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    return preexec
+
+
+def signal_process(pid: int, sig: int) -> bool:
+    """Signal `pid` alone if it is ours; False otherwise."""
+    if not owned_by_me(pid):
+        return False
+    try:
+        os.kill(pid, sig)
+        return True
+    except ProcessLookupError:
+        return False
 
 
 def signal_group(pid: int, sig: int = signal.SIGTERM) -> bool:

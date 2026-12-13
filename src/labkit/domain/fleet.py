@@ -14,7 +14,14 @@ class FleetConfigError(ValueError):
 
 @dataclass(frozen=True)
 class Defaults:
-    """Fleet-wide policy defaults (`defaults:` in the fleet file)."""
+    """Fleet-wide policy defaults (`defaults:` in the fleet file).
+
+    Attributes:
+        max_jobs_per_gpu: Most packable jobs of this user on one GPU
+            (1 = no packing); a node may override it.
+        pack_warmup_s: Seconds a packed job's `gpu_mem_gb` counts as taken
+            on its GPU, on top of what nvidia-smi shows, while it loads.
+    """
 
     free_mem_mib: int = 1024
     free_util_pct: int = 5
@@ -26,6 +33,12 @@ class Defaults:
     hold_ttl_default_h: float = 6.0
     hold_ttl_max_h: float = 24.0
     hold_share_reserve_gb: float = 8.0
+    max_jobs_per_gpu: int = 1
+    pack_warmup_s: float = 300.0
+
+    def __post_init__(self) -> None:
+        if self.pack_warmup_s < 0:
+            raise FleetConfigError("defaults: negative pack_warmup_s")
 
 
 @dataclass(frozen=True)
@@ -36,8 +49,12 @@ class NodePolicy:
         gpus: Usable GPU indices; nothing else is ever considered.
         prefer: Filled first; the rest of `gpus` only when these are used.
         forbidden: Never used, even when free.
-        max_gpus: Cap on this user's jobs + holds; None means no cap.
+        max_gpus: Cap on the GPUs this user's jobs + holds use; None means
+            no cap.
         local: Node-local persistent dir for heavy artifacts; None if absent.
+        max_jobs_per_gpu: Most packable jobs of this user on one GPU.
+        lendable: Forbidden GPUs that jobs with `borrow` may use while no
+            other user does; such a job yields when another user arrives.
     """
 
     name: str
@@ -53,14 +70,22 @@ class NodePolicy:
     max_cpu_threads: int
     min_free_disk_gb: int
     heavy_outputs: bool
+    max_jobs_per_gpu: int = 1
+    lendable: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if set(self.gpus) & set(self.forbidden):
             raise FleetConfigError(f"{self.name}: gpus overlap forbidden")
+        if not set(self.lendable) <= set(self.forbidden):
+            raise FleetConfigError(
+                f"{self.name}: lendable not within forbidden"
+            )
         if not set(self.prefer) <= set(self.gpus):
             raise FleetConfigError(f"{self.name}: prefer not within gpus")
         if self.max_gpus is not None and self.max_gpus < 0:
             raise FleetConfigError(f"{self.name}: negative max_gpus")
+        if self.max_jobs_per_gpu < 1:
+            raise FleetConfigError(f"{self.name}: max_jobs_per_gpu < 1")
 
 
 @dataclass(frozen=True)
@@ -107,6 +132,10 @@ def build_fleet(raw: Mapping[str, Any]) -> Fleet:
                     n.get("min_free_disk_gb", d.min_free_disk_gb)
                 ),
                 heavy_outputs=bool(n.get("heavy_outputs", d.heavy_outputs)),
+                max_jobs_per_gpu=int(
+                    n.get("max_jobs_per_gpu", d.max_jobs_per_gpu)
+                ),
+                lendable=tuple(n.get("lendable", ())),
             )
         except KeyError as err:
             raise FleetConfigError(f"node {name}: missing {err}") from err
@@ -175,3 +204,16 @@ def classify_gpu(
         for s in samples
     )
     return GpuState.FREE if quiet else GpuState.BUSY_UNKNOWN
+
+
+def others_present(samples: Sequence[GpuSample], user: str) -> int:
+    """Other users' compute processes that every sample of one GPU shows.
+
+    Returns:
+        The fewest such processes in any one sample: 0 unless each sample
+        has at least one. A process not visible on this host counts as
+        another user's, as in `classify_gpu`.
+    """
+    if not samples:
+        raise ValueError("no samples")
+    return min(sum(o != user for o in s.owners) for s in samples)

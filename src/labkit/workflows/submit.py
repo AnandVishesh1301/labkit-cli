@@ -23,6 +23,7 @@ from labkit.io.atomic_io import (
 from labkit.io.bus_io import Bus
 from labkit.io.env_io import LabPaths, expand_home, pathns, to_home_rel
 from labkit.io.pin_io import (
+    PinError,
     diff_sha256,
     ensure_pin,
     ensure_venv,
@@ -47,6 +48,8 @@ class SubmitOptions:
 
     Attributes:
         after: Run-sets that must end before this one starts.
+        code_sha: Commit to pin instead of the checkout's HEAD; uncommitted
+            changes of the checkout are then irrelevant.
     """
 
     spec: Path
@@ -54,6 +57,7 @@ class SubmitOptions:
     no_tests: bool = False
     dry_run: bool = False
     after: tuple[After, ...] = ()
+    code_sha: str | None = None
 
 
 def _run_tests(code_root: Path, venv: Path) -> None:
@@ -116,10 +120,22 @@ def submit(opts: SubmitOptions) -> dict[str, object]:
         raise SubmitError(str(err)) from err
     paths = LabPaths.current()
     bus = Bus(paths.bus)
+    if bus.archive_dir(spec.run_set_id).exists():
+        raise SubmitError(
+            f"{spec.run_set_id} is archived; submit under a new run_set_id"
+        )
     _check_after(bus, spec.run_set_id, opts.after)
 
-    sha = resolve_sha(repo)
-    dirty = is_dirty(repo)
+    if opts.code_sha is None:
+        sha, dirty = resolve_sha(repo), is_dirty(repo)
+    elif opts.dev:
+        raise SubmitError("--code-sha pins a commit; it cannot run with --dev")
+    else:
+        try:
+            sha = resolve_sha(repo, opts.code_sha)
+        except PinError as err:
+            raise SubmitError(f"--code-sha {opts.code_sha}: {err}") from err
+        dirty = False
     runs = paths.labdata / spec.project / spec.tree / spec.run_set_id
     spec_sha = sha256_file(spec_path)
     early = read_json_or_none(runs / "run_set.json")
